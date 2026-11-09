@@ -1,5 +1,7 @@
 # Overleaf Personal Tools
 
+**简体中文** | [English](README.en.md)
+
 为 Overleaf 增加项目命令补全、公式预览和文稿问答的 Chrome 扩展。支持 Overleaf 英文站与中文站，设置嵌入原有 **Settings → Extension**，界面跟随网站语言和主题。
 
 这是独立的非官方工具，与 Overleaf、OpenAI 或 API 服务商没有隶属或背书关系。目前通过 GitHub 源码和解压扩展分发，未在 Chrome Web Store 上架。

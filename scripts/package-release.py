@@ -44,7 +44,7 @@ def main():
     ).decode().split('\0')
     # Explicit roots keep unrelated local additions out of release artifacts.
     roots = {'src', 'native', 'tests', 'scripts', 'dev', 'assets', 'docs', 'acceptance', 'licenses'}
-    top = {'.gitignore', '.gitattributes', 'README.md', 'CHANGELOG.md', 'CHROMEWEBSTORE.md',
+    top = {'.gitignore', '.gitattributes', 'README.md', 'README.en.md', 'CHANGELOG.md', 'CHROMEWEBSTORE.md',
            'LICENSE', 'THIRD_PARTY_NOTICES.md', 'vitest.config.ts',
            'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.json',
            'manifest.json', 'api-settings.html', 'api-settings.css', 'dev.sh'}
@@ -63,7 +63,7 @@ def main():
     required = {'src/content.ts', 'src/preview/render.ts', 'src/codex/panel.ts',
                 'native/host.py', 'native/codex_host.py', 'native/install.py',
                 'native/install_codex.py', 'native/platform_utils.py', 'native/cache_lifecycle.py',
-                'pnpm-lock.yaml', 'vitest.config.ts', '.gitattributes', 'docs/installation.md',
+                'pnpm-lock.yaml', 'vitest.config.ts', '.gitattributes', 'README.md', 'README.en.md', 'docs/installation.md',
                 'docs/windows.md', 'acceptance/README.md', 'acceptance/project/main.tex',
                 'acceptance/project/chapter.tex', 'scripts/windows-acceptance.py'}
     required |= LICENSE_FILES
