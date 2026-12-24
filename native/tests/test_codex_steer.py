@@ -46,7 +46,7 @@ class SteeringTests(unittest.TestCase):
                                    expectedTurnId=started['turnId'], **values))
     def test_two_steers_append_distinct_messages_and_preserve_initial_context(self):
         started = self.start(); server = self.servers[-1]
-        self.steer(started, question='Use chirality.', answerQuote={'text': 'Earlier explanation'})
+        self.steer(started, question='Use a diagram.', answerQuote={'text': 'Earlier explanation'})
         first = self.messages.wait('steered', 'steer-1')
         self.native.handle(request(id='steer-2', op='steer', expectedConversationId=THREAD,
                                    expectedTurnId=started['turnId'], question='Also explain the signs.'))
@@ -55,7 +55,7 @@ class SteeringTests(unittest.TestCase):
         calls = [params for method, params in server.calls if method == 'turn/steer']
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]['expectedTurnId'], started['turnId'])
-        self.assertEqual(calls[0]['input'][0]['text'], 'Use chirality.')
+        self.assertEqual(calls[0]['input'][0]['text'], 'Use a diagram.')
         context = next(iter(calls[0]['additionalContext'].values()))
         self.assertEqual(context['kind'], 'untrusted')
         self.assertIn('Some definitions.', context['value'])
@@ -65,7 +65,7 @@ class SteeringTests(unittest.TestCase):
         self.assertEqual(sum(method == 'turn/start' for method, _ in server.calls), 1)
         server.complete(); self.messages.wait('done')
         users = [m for m in self.store.page(request())['messages'] if m['role'] == 'user']
-        self.assertEqual([m['text'] for m in users], [request()['question'], 'Use chirality.', 'Also explain the signs.'])
+        self.assertEqual([m['text'] for m in users], [request()['question'], 'Use a diagram.', 'Also explain the signs.'])
         self.assertEqual([m['messageId'] for m in users[1:]], [first['userMessageId'], second['userMessageId']])
     def test_wrong_turn_account_project_or_source_cannot_steer(self):
         started = self.start(); server = self.servers[-1]

@@ -139,7 +139,7 @@ class SyncTests(unittest.TestCase):
         self.world.turns = [turn('annotation', wrapped, 'Answer')]
         message = self.sync()['messages'][0]
         self.assertEqual(message['text'],'Actual follow-up')
-        self.assertIn('C_2',message['answerQuote']['text'])
+        self.assertIn('A_1',message['answerQuote']['text'])
         self.assertNotIn('response-annotations',message['text'])
         self.assertEqual(self.world.turns[0]['items'][0]['content'][0]['text'],wrapped)
 

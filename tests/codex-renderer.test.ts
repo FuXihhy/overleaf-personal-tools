@@ -48,15 +48,15 @@ describe('streamed Codex Markdown and mathematics', () => {
     expect(renderMath.mock.calls).toEqual([['a+\n\n-b=c',false],['a+\n\n-b=c',true]]);
   });
 
-  it('renders every formula in the real 87-expression long-answer regression, including the last bullet points', async () => {
+  it('renders every formula in the synthetic 87-expression long-answer regression, including the last bullet points', async () => {
     const element = target();
     const early = Array.from({length:80}, (_, i) => `- Formula \\(x_{${i}}\\).`).join('\n');
-    const late = String.raw`- 选中段落之前的 “the reducing direction is \(E_5\)” 不准确。实施零模截断的是 \(K=\partial_y|_x\)；\(E_5\) 是进入正交标架计算的方向。
-- 后面分隔线之后又保留了一套没有 \(1/\sqrt2\) 的公式。在 \(\sigma\)、几何向量 \(V\) 和 \(Q\psi=D\sigma\) 的约定都不变时，它不能直接与当前这套公式混用。`;
+    const late = String.raw`- 示例中的“the third point is \(P_3\)”描述了采样位置。沿水平方向测量斜率时，记 \(m=\partial_x f|_{P_3}\)，其中 \(P_3\) 是网格上的第三个采样点。
+- 单位正方形的对角线与坐标轴夹角相同。投影系数为 \(1/\sqrt2\)，用 \(\theta\) 表示夹角，用 \(L\) 表示长度，则水平投影为 \(L\cos\theta=L/\sqrt2\)。`;
     const dispose = renderAssistantMessage(element, early + '\n' + late, { renderMath: realMath });
     await vi.waitFor(() => expect(element.querySelectorAll('.opt-codex-math svg')).toHaveLength(87), {timeout:5000,interval:10});
     expect([...element.querySelectorAll('.opt-codex-math')].slice(80).map(node=>node.getAttribute('aria-label')))
-      .toEqual(['E_5','K=\\partial_y|_x','E_5','1/\\sqrt2','\\sigma','V','Q\\psi=D\\sigma']);
+      .toEqual(['P_3','m=\\partial_x f|_{P_3}','P_3','1/\\sqrt2','\\theta','L','L\\cos\\theta=L/\\sqrt2']);
     expect(element.textContent).not.toContain('\\('); dispose();
   });
 
@@ -110,7 +110,7 @@ b=c\) continues on another line.
   \[
   \frac{1}{\sqrt{2}}V^\mu D_\mu X
   \]
-  - Nested \(E_5\).
+  - Nested \(F_3\).
 - The next item has $$x^2=1$$.`;
     renderAssistantMessage(element,input,{renderMath:realMath});
     await vi.waitFor(()=>expect(element.querySelectorAll('svg')).toHaveLength(4),{timeout:3000,interval:10});

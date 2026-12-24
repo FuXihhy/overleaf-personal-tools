@@ -57,7 +57,7 @@ describe('Codex native broker', () => {
     port.receive(ask);expect(h.native).toHaveLength(0);
     await flushBroker();expect(read).toHaveBeenCalledWith(settingsKey);
     expect(h.native[0].postMessage).toHaveBeenCalledWith(ask);
-    const steer={...ask,id:'addition',op:'steer',expectedConversationId:'01a18cbd-8295-7070-8093-1902e8a20546',expectedTurnId:'current'};
+    const steer={...ask,id:'addition',op:'steer',expectedConversationId:'00000000-0000-7000-8000-000000000001',expectedTurnId:'current'};
     read.mockResolvedValueOnce({[settingsKey]:{...ask.settings,enabled:false}});
     port.receive(steer);await flushBroker();
     expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({id:'addition',type:'error',notAccepted:true,errorCode:'access_unverified'}));
@@ -135,7 +135,7 @@ describe('Codex native broker', () => {
   });
   it('settles history pages and holds the project lock during a conversation switch', async () => {
     vi.useFakeTimers();const h=broker(),first=h.open(),second=h.open();
-    const conversationId='01a18cbd-8295-7070-8093-1902e8a20546';
+    const conversationId='00000000-0000-7000-8000-000000000001';
     first.receive({...request('select','history-select'),conversationId});
     second.receive(request('overlap'));
     expect(second.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({id:'overlap',type:'error'}));

@@ -56,7 +56,7 @@ function withAccount() {
   const account=document.createElement('meta');account.name='ol-user_id';account.content='abcdef0123456789abcdef01';document.head.append(account);
   return account;
 }
-const conversationId='01a18cbd-8295-7070-8093-1902e8a20546';
+const conversationId='00000000-0000-7000-8000-000000000001';
 const initialMessages:CodexMessage[]=[{messageId:'m1',role:'user',text:'Earlier question'},{messageId:'m2',role:'assistant',text:'Earlier answer'}];
 const historyPage=(messages=initialMessages,overrides:Partial<CodexEvent>={}):CodexEvent=>({id:'read',type:'history',conversationId,messages,remoteState:'idle',syncRevision:'a'.repeat(64),...overrides});
 const serviceStatus=(route?:CodexEvent['conversationRoute'],id=conversationId):CodexEvent=>({
@@ -836,7 +836,7 @@ describe('Codex content integration', () => {
 
   it('keeps this page pinned to its conversation while another page has selected a different chat',async()=>{
     withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
-    const otherConversationId='01a18cbd-8295-7070-8093-1902e8a20547';
+    const otherConversationId='00000000-0000-7000-8000-000000000002';
     mocks.request.mockResolvedValue(historyPage(initialMessages,{activeConversationId:otherConversationId,remoteState:'unknown',syncPending:true,syncRevision:undefined}));
     mocks.panel.setMessages.mockClear();openForSynchronization();await flush();
     expect(mocks.panel.setRemoteState).toHaveBeenLastCalledWith('unknown',true);
@@ -977,7 +977,7 @@ describe('Codex content integration', () => {
 
   it('recovers startup history failure before asking and pins the expected active conversation', async () => {
     const account=document.createElement('meta');account.name='ol-user_id';account.content='abcdef0123456789abcdef01';document.head.append(account);
-    const id='01a18cbd-8295-7070-8093-1902e8a20546';let reads=0;
+    const id='00000000-0000-7000-8000-000000000001';let reads=0;
     const messages:CodexMessage[]=[{role:'user',text:'Previous question'},{role:'assistant',text:'Previous answer'}];
     mocks.request.mockImplementation(async(op:string)=>{
       if(op==='history-read'){
@@ -995,7 +995,7 @@ describe('Codex content integration', () => {
   });
   it('switches scoped local history, prepends older pages, and keeps them when sending again', async () => {
     await boot();mocks.request.mockClear();mocks.panel.setMessages.mockClear();mocks.loadMessages.mockClear();
-    const id='01a18cbd-8295-7070-8093-1902e8a20546';
+    const id='00000000-0000-7000-8000-000000000001';
     const current:CodexMessage[]=[{role:'user',text:'Recent question'},{role:'assistant',text:'Recent answer'}];
     const older:CodexMessage[]=[{role:'user',text:'First question'},{role:'assistant',text:'First answer'}];
     mocks.request.mockImplementation(async(op:string,data:{cursor?:string}={})=>{
@@ -1019,7 +1019,7 @@ describe('Codex content integration', () => {
   it('retains the current messages on failed history selection and clears only after successful New conversation', async () => {
     await boot();mocks.panel.setMessages.mockClear();
     mocks.request.mockRejectedValueOnce(new Error('Local helper unavailable'));
-    await expect(mocks.panelOptions!.onSelectConversation!('01a18cbd-8295-7070-8093-1902e8a20546')).rejects.toThrow('unavailable');
+    await expect(mocks.panelOptions!.onSelectConversation!('00000000-0000-7000-8000-000000000001')).rejects.toThrow('unavailable');
     expect(mocks.panel.setMessages).not.toHaveBeenCalled();expect(mocks.model!().codexBusy).toBe(false);
     mocks.request.mockResolvedValueOnce({id:'new',type:'done'});
     await mocks.panelOptions!.onNewChat();
@@ -1338,9 +1338,9 @@ describe('captured follow-up queue and active-turn steering',()=>{
       if(op==='steer')return Promise.resolve({id:'steer',type:'steered',threadId:conversationId,turnId:'turn-active',userMessageId:'m3'});
       return Promise.resolve({id:'other',type:'done'});
     });
-    const sending=mocks.panelOptions!.onSend('First');await started.promise;await mocks.panelOptions!.onSteer!('Use chirality',selection);
-    const call=mocks.request.mock.calls.find(([op])=>op==='steer')!;expect(call[1]).toEqual(expect.objectContaining({expectedTurnId:'turn-active',expectedConversationId:conversationId,question:'Use chirality',selection}));
-    expect(mocks.panel.insertSteeringMessage).toHaveBeenCalledWith(expect.objectContaining({messageId:'m3',role:'user',text:'Use chirality'}));
+    const sending=mocks.panelOptions!.onSend('First');await started.promise;await mocks.panelOptions!.onSteer!('Use a diagram',selection);
+    const call=mocks.request.mock.calls.find(([op])=>op==='steer')!;expect(call[1]).toEqual(expect.objectContaining({expectedTurnId:'turn-active',expectedConversationId:conversationId,question:'Use a diagram',selection}));
+    expect(mocks.panel.insertSteeringMessage).toHaveBeenCalledWith(expect.objectContaining({messageId:'m3',role:'user',text:'Use a diagram'}));
     expect(mocks.request.mock.calls.some(([op])=>op==='cancel')).toBe(false);stream?.({id:'ask',type:'delta',text:' continued'});
     expect(mocks.panel.setAssistantText).toHaveBeenLastCalledWith('Original partial continued');first.resolve({id:'ask',type:'done',text:'Complete original answer'});await sending;
   });

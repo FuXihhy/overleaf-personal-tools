@@ -85,14 +85,14 @@ describe('conversation names in the assistant header', () => {
   });
 
   it('holds the new name in the header until the first local turn starts, then persists it once', async () => {
-    app.settings.askForTitle = true; newChat(); await tick(); await save('  拓扑扭转  ');
-    expect(title()).toBe('拓扑扭转'); expect(app.write).not.toHaveBeenCalled();
+    app.settings.askForTitle = true; newChat(); await tick(); await save('  示例笔记  ');
+    expect(title()).toBe('示例笔记'); expect(app.write).not.toHaveBeenCalled();
     app.panel.setConversation(undefined); await tick();
-    expect(title()).toBe('拓扑扭转');
+    expect(title()).toBe('示例笔记');
     app.panel.setConversation(first, 'Question', true); await tick();
     app.panel.setConversation(first, 'Updated automatically'); await tick();
-    expect(app.write).toHaveBeenCalledExactlyOnceWith(first, 'title', '拓扑扭转');
-    expect(title()).toBe('拓扑扭转');
+    expect(app.write).toHaveBeenCalledExactlyOnceWith(first, 'title', '示例笔记');
+    expect(title()).toBe('示例笔记');
   });
 
   it('does not transfer an unsent name to another thread selected in history or another tab', async () => {

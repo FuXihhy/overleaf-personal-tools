@@ -143,7 +143,7 @@ class TransportTests(unittest.TestCase):
         tools = [{'type': 'function', 'function': {'name': 'read_project_file', 'parameters': {'type': 'object'}}}]
         data = event(chunk(reasoning_content='provider reasoning retained only in this continuation'))
         data += event(chunk(tool_calls=[{'index': 0, 'id': 'call_1', 'type': 'function', 'function': {'name': 'read_project_file', 'arguments': '{"snapshot_id":'}}]))
-        data += event(chunk(tool_calls=[{'index': 0, 'function': {'arguments': '"snapshot-1","path":"Localization.tex"}'}}]))
+        data += event(chunk(tool_calls=[{'index': 0, 'function': {'arguments': '"snapshot-1","path":"Example.tex"}'}}]))
         data += event(chunk(reason='tool_calls')) + b'data: [DONE]\n\n'
         api, raw = self.transport(Response(data)); displayed = []
         result = api.stream([], displayed.append, tools)
@@ -410,9 +410,9 @@ class BackendTests(unittest.TestCase):
         self.backend.connection_factory = factory
 
     def test_snapshot_tools_read_on_demand_without_sending_full_project(self):
-        call = {'id': 'call-1', 'type': 'function', 'function': {'name': 'read_project_file', 'arguments': json.dumps({'snapshot_id': 'snapshot-1', 'path': 'Localization.tex'})}}
+        call = {'id': 'call-1', 'type': 'function', 'function': {'name': 'read_project_file', 'arguments': json.dumps({'snapshot_id': 'snapshot-1', 'path': 'Example.tex'})}}
         self.snapshot_factory([{'role': 'assistant', 'content': None, 'tool_calls': [call]}, {'role': 'assistant', 'content': 'Located from source.'}])
-        with mock.patch('manuscript_mcp.call_tool', return_value={'content': [{'type': 'text', 'text': '{"path":"Localization.tex","text":"needed passage"}'}]}) as tool:
+        with mock.patch('manuscript_mcp.call_tool', return_value={'content': [{'type': 'text', 'text': '{"path":"Example.tex","text":"needed passage"}'}]}) as tool:
             req = self.ask(snapshotId='snapshot-1', files=[{'path': 'bad.tex', 'content': 'never send me'}],
                            projectSnapshot={'snapshot_id': 'snapshot-1', 'file_count': 2, 'total_bytes': 16000000})
         self.host.project_context.get.assert_called_with(self.host.store.key(req), 'snapshot-1')

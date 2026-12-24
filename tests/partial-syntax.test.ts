@@ -9,13 +9,13 @@ const tolerant = (tex: string) => renderFormula(tex, emptyIndex(), false, { tole
 const glyph = (doc: Document, code: string) => doc.querySelector(`[data-c="${code}"]`)!;
 
 describe('partial structural errors during typing', () => {
-  it('only marks V_ red in the reported formula and keeps E_5 and partial_y typeset', async () => {
-    const tex = String.raw`E_5=\partial_y-V_`;
+  it('only marks V_ red in the sample formula and keeps F_3 and partial_x typeset', async () => {
+    const tex = String.raw`F_3=\partial_x-V_`;
     const result = await tolerant(tex);
     expect(result.fallbackText).toBeUndefined();
     expect(result.diagnostics).toHaveLength(1);
     const doc = parse(result.svg);
-    for (const code of ['1D438', '35', '3D', '1D715', '1D466', '2212']) {
+    for (const code of ['1D439', '33', '3D', '1D715', '1D465', '2212']) {
       expect(glyph(doc, code), code).not.toBeNull();
       expect(red(glyph(doc, code)), code).toBe(false);
     }
@@ -68,10 +68,10 @@ describe('partial structural errors during typing', () => {
   });
 
   it('restores the exact normal layout after completion, with no state shared with later renders', async () => {
-    for (const tex of ['E_5=\\partial_y-V_', 'E_5=\\partial_y-V_{', 'E_5=\\partial_y-V_{i']) {
+    for (const tex of ['F_3=\\partial_x-V_', 'F_3=\\partial_x-V_{', 'F_3=\\partial_x-V_{i']) {
       expect((await tolerant(tex)).svg).toContain('#c62828');
     }
-    const tex = String.raw`E_5=\partial_y-V_{i}`;
+    const tex = String.raw`F_3=\partial_x-V_{i}`;
     const result = await tolerant(tex);
     expect(result.diagnostics).toEqual([]);
     expect(result.svg).not.toContain('#c62828');

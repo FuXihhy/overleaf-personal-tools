@@ -18,11 +18,11 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 spec = importlib.util.spec_from_file_location('desktop_ipc_tested', Path(__file__).parents[1] / 'desktop_ipc.py')
 ipc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ipc)
-THREAD = '01a18cbd-8295-7070-8093-1902e8a20546'
-OTHER = '01a18cbd-8295-7070-8093-1902e8a20547'
-CLIENT = '01a18cbd-8295-7070-8093-1902e8a20548'
-OWNER = '01a18cbd-8295-7070-8093-1902e8a20549'
-NONCE = '01a18cbd-8295-7070-8093-1902e8a20550'
+THREAD = '00000000-0000-7000-8000-000000000001'
+OTHER = '00000000-0000-7000-8000-000000000002'
+CLIENT = '00000000-0000-7000-8000-000000000003'
+OWNER = '00000000-0000-7000-8000-000000000004'
+NONCE = '00000000-0000-7000-8000-000000000005'
 
 
 @unittest.skipUnless(os.name == 'posix', 'Unix writer lock and socket checks')

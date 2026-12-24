@@ -13,7 +13,7 @@ async function selectAnswerRange(range?: Range) {
   await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); await flush();
 }
 function contentsRange(element: Element) { const range = document.createRange(); range.selectNodeContents(element); return range; }
-const selection = { path: 'sections/localization.tex', text: '\\phi = 0', from: 10, to: 18, startLine: 3, endLine: 3, before: 'Assume ', after: ' in this vacuum.' };
+const selection = { path: 'sections/example.tex', text: '\\phi = 0', from: 10, to: 18, startLine: 3, endLine: 3, before: 'Assume ', after: ' in this vacuum.' };
 function nativeRail() {
   const layout = document.createElement('div'); layout.className = 'ide-redesign-inner';
   layout.innerHTML = `<nav class="ide-rail"><div class="ide-rail-tabs-nav"><div class="ide-rail-tabs-wrapper">
@@ -524,7 +524,7 @@ describe('Codex Assistant in the Overleaf rail', () => {
     panel.appendMessage('user', 'Explain this', selection); panel.clearSelection();
     const quote = document.querySelector<HTMLDetailsElement>('.opt-codex-message-selection')!;
     expect(quote.querySelector('.opt-codex-quote-full')!.textContent).toBe(selection.text);
-    expect(quote.querySelector('summary')!.textContent).toContain('sections/localization.tex · 3');
+    expect(quote.querySelector('summary')!.textContent).toContain('sections/example.tex · 3');
     quote.open = true; panel.setStatus('Connected');
     expect(quote.open).toBe(true);
     panel.setMessages([{role:'user',text:'Restored question',selection}]);

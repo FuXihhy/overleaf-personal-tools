@@ -225,7 +225,7 @@ describe('Codex messages crossing extension/native boundaries', () => {
     expect(parseCodexEvent({id:'read',type:'history',messages:[],remoteState:'idle'})).not.toHaveProperty('syncPending');
   });
   it('validates scoped history operations, selectors and bounded cursors', () => {
-    const id='01a18cbd-8295-7070-8093-1902e8a20546';
+    const id='00000000-0000-7000-8000-000000000001';
     const base={version:1,id:'history',projectId};
     expect(validCodexRequest({...base,op:'history-list',limit:30})).toBe(true);
     expect(validCodexRequest({...base,op:'history-read',conversationId:id,cursor:'page-2'})).toBe(true);
@@ -235,7 +235,7 @@ describe('Codex messages crossing extension/native boundaries', () => {
     }
   });
   it('parses history without forwarding private fields and rejects malformed quotations', () => {
-    const id='01a18cbd-8295-7070-8093-1902e8a20546';
+    const id='00000000-0000-7000-8000-000000000001';
     const event={id:'history',type:'history',activeConversationId:id,conversationId:id,messages:[{role:'user',text:'Why?',selection},{role:'assistant',text:'Because.'}],conversations:[{id,title:'Overleaf',updatedAt:1793362851000,privatePath:'/private'}]};
     expect(parseCodexEvent(event)).toMatchObject({type:'history',messages:event.messages,conversations:[{id,title:'Overleaf',updatedAt:1793362851000}]});
     expect(parseCodexEvent(event)?.conversations?.[0]).not.toHaveProperty('privatePath');

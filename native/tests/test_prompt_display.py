@@ -8,9 +8,9 @@ from prompt_display import (parse_generated_question, ANNOTATION_GUIDANCE,
                             LEGACY_ANNOTATION_GUIDANCE, MAX_WRAPPER_CHARACTERS)
 
 
-def envelope(items=None, question='能不能用 chirality 解释？', guidance=ANNOTATION_GUIDANCE):
+def envelope(items=None, question='能不能用图像解释这个例子？', guidance=ANNOTATION_GUIDANCE):
     if items is None:
-        items = [{'text': r'若 \(C_2\Psi=\chi_2\Psi\)，则成立。',
+        items = [{'text': r'若 \(A_1\eta=\beta_1\eta\)，则成立。',
                   'source': {'messageId': 'message-123', 'startOffset': 12, 'endOffset': 35}}]
     return ('\n# Response annotations:\n' + guidance + '\n<response-annotations>\n'
             + json.dumps(items, ensure_ascii=False) + '\n</response-annotations>\n\n## My request:\n'
@@ -22,8 +22,8 @@ class PromptDisplayTests(unittest.TestCase):
         original = envelope()
         before = original
         result = parse_generated_question(original)
-        self.assertEqual(result, {'text': '能不能用 chirality 解释？', 'answerQuote': {
-            'text': r'若 \(C_2\Psi=\chi_2\Psi\)，则成立。', 'messageId': 'message-123'}})
+        self.assertEqual(result, {'text': '能不能用图像解释这个例子？', 'answerQuote': {
+            'text': r'若 \(A_1\eta=\beta_1\eta\)，则成立。', 'messageId': 'message-123'}})
         self.assertEqual(original, before)
         self.assertNotIn('startOffset', json.dumps(result))
         self.assertNotIn('one-based array', json.dumps(result))

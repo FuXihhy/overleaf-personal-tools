@@ -18,7 +18,7 @@ class ContextTransportTests(unittest.TestCase):
     def test_all_large_context_fields_survive_multibyte_and_escape_boundaries(self):
         source = {'project_id': PROJECT, 'editor_selection': {'text': '公式😀\\\\"\n' * 4000},
                   'assistant_answer_quote': {'text': '引用' * 5000},
-                  'project_files': [{'path': 'Localization.tex', 'content': 'begin\n' + 'middle \\cN ' * 10000 + '\nend'}],
+                  'project_files': [{'path': 'Example.tex', 'content': 'begin\n' + 'middle \\cN ' * 10000 + '\nend'}],
                   'project_snapshot': {'snapshot_id': 'snapshot-1'}}
         fragments = build_additional_context(source)
         manifest = json.loads(fragments.pop('overleaf_manuscript_' + PROJECT)['value'])
