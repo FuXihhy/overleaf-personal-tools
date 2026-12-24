@@ -1,18 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { saveCodexMessages, loadCodexClickToCopy, saveCodexClickToCopy, loadCodexCopyToast, saveCodexCopyToast, loadCodexBusyMessageBehavior, saveCodexBusyMessageBehavior, codexStorageKey, loadCodexSettings, saveCodexSettings, loadCodexPanelPosition, saveCodexPanelPosition, saveCodexDefaults, type CodexDefaults } from '../src/codex/storage';
+import { saveCodexMessages, loadCodexClickToCopy, saveCodexClickToCopy, loadCodexCopyToast, saveCodexCopyToast, loadCodexAskForTitle, saveCodexAskForTitle, loadCodexBusyMessageBehavior, saveCodexBusyMessageBehavior, codexStorageKey, loadCodexSettings, saveCodexSettings, loadCodexPanelPosition, saveCodexPanelPosition, saveCodexDefaults, type CodexDefaults } from '../src/codex/storage';
 import { DEFAULT_CODEX_SETTINGS, type CodexMessage, type CodexSelection } from '../src/codex/types';
 
 const projectId = '0123456789abcdef01234567', accountId = '123456789abcdef012345678';
 const selection: CodexSelection = { path: 'notes.tex', text: 'x=0', from: 12, to: 15, startLine: 2, endLine: 2, before: 'Assume ', after: '.' };
 const pair = (label: string, text: string): CodexMessage[] => [{ role: 'user', text: label, selection }, { role: 'assistant', text }];
-const cost = (messages: CodexMessage[]) => messages.reduce((total, message) => total + message.text.length + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0), 0);
+const cost = (messages: CodexMessage[]) => messages.reduce((total, message) => total + message.text.length + (message.activity?.length ?? 0) + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0), 0);
 
-describe('browser-only formula click preference', () => {
+describe('browser-only interaction preferences', () => {
   let stored: Record<string, unknown>;
   beforeEach(() => {
     stored={};vi.stubGlobal('chrome',{storage:{local:{get:vi.fn(async(key:string)=>({[key]:stored[key]})),set:vi.fn(async(values:Record<string,unknown>)=>{Object.assign(stored,values);})}}});
   });
   afterEach(() => vi.unstubAllGlobals());
+  it('only prompts for names after an explicit opt-in for the account and project', async () => {
+    const scope = codexStorageKey(projectId, accountId);
+    for (const value of [undefined, false, 'true', 1, null]) {
+      stored[scope + ':ask-for-title'] = value;
+      expect(await loadCodexAskForTitle(projectId, accountId)).toBe(false);
+    }
+    await saveCodexAskForTitle(projectId, accountId, true);
+    expect(await loadCodexAskForTitle(projectId, accountId)).toBe(true);
+    expect(await loadCodexAskForTitle('another-project', accountId)).toBe(false);
+    expect(await loadCodexAskForTitle(projectId, 'another-account')).toBe(false);
+    expect(stored).toEqual({ [scope + ':ask-for-title']: true });
+  });
   it('defaults to off and only accepts explicitly saved true', async () => {
     const key=codexStorageKey(projectId,accountId)+':click-to-copy';
     for(const value of [undefined,false,'true',1,null]){stored[key]=value;expect(await loadCodexClickToCopy(projectId,accountId)).toBe(false);}
@@ -58,7 +70,7 @@ describe('account-scoped assistant defaults', () => {
   const providerId = '12345678-1234-1234-1234-123456789abc';
   const defaults: CodexDefaults = {
     settings: { ...DEFAULT_CODEX_SETTINGS, enabled: false, model: 'gpt-6-astra', effort: 'ultra', contextMode: 'selection', providerId },
-    panelPosition: 'right', busyMessageBehavior: 'steer', clickToCopy: true, copyToast: true,
+    panelPosition: 'right', busyMessageBehavior: 'steer', askForTitle: true, clickToCopy: true, copyToast: true,
   };
   beforeEach(() => {
     stored = {};
@@ -77,7 +89,32 @@ describe('account-scoped assistant defaults', () => {
     expect(await loadCodexBusyMessageBehavior(projectId, accountId)).toBe('steer');
     expect(await loadCodexClickToCopy(projectId, accountId)).toBe(true);
     expect(await loadCodexCopyToast(projectId, accountId)).toBe(true);
+    expect(await loadCodexAskForTitle(projectId, accountId)).toBe(true);
     expect(stored).toEqual(before);
+  });
+
+  it('scopes explicit access defaults, preserves older project settings and clears elevated access on API changes',async()=>{
+    await saveCodexSettings(projectId,accountId,DEFAULT_CODEX_SETTINGS);
+    await saveCodexDefaults(accountId,{...defaults,settings:{...DEFAULT_CODEX_SETTINGS,accessMode:'research'}});
+    expect(await loadCodexSettings(projectId,accountId)).toEqual(DEFAULT_CODEX_SETTINGS);
+    expect(await loadCodexSettings('another-project',accountId)).toMatchObject({accessMode:'research'});
+    expect(await loadCodexSettings('another-project','another-account')).toEqual(DEFAULT_CODEX_SETTINGS);
+    await saveCodexSettings(projectId,accountId,{...DEFAULT_CODEX_SETTINGS,accessMode:'full'},'project');
+    expect(await loadCodexSettings(projectId,accountId)).toMatchObject({accessMode:'full'});
+    await saveCodexSettings(projectId,accountId,{...DEFAULT_CODEX_SETTINGS,providerId,accessMode:'full'},'full');
+    expect(await loadCodexSettings(projectId,accountId)).toEqual({...DEFAULT_CODEX_SETTINGS,providerId});
+    await saveCodexDefaults(accountId,{...defaults,settings:{...DEFAULT_CODEX_SETTINGS,providerId,accessMode:'full'}});
+    expect(await loadCodexSettings('another-project',accountId)).not.toHaveProperty('accessMode');
+  });
+
+  it('refuses stale unrelated autosaves that could restore permissions revoked in another tab',async()=>{
+    const privileged={...DEFAULT_CODEX_SETTINGS,accessMode:'full' as const};
+    await saveCodexSettings(projectId,accountId,privileged,'project');
+    await saveCodexSettings(projectId,accountId,{...privileged,accessMode:'project'},'full');
+    await expect(saveCodexSettings(projectId,accountId,{...privileged,effort:'high'},'full')).rejects.toThrow('Another tab changed the access mode');
+    expect(await loadCodexSettings(projectId,accountId)).toEqual(DEFAULT_CODEX_SETTINGS);
+    await saveCodexSettings(projectId,accountId,{...DEFAULT_CODEX_SETTINGS,effort:'high'},'full');
+    expect(await loadCodexSettings(projectId,accountId)).toEqual({...DEFAULT_CODEX_SETTINGS,effort:'high'});
   });
 
   it('preserves explicit project values including false, left, queue and Follow Codex', async () => {
@@ -87,12 +124,14 @@ describe('account-scoped assistant defaults', () => {
     await saveCodexBusyMessageBehavior(projectId, accountId, 'queue');
     await saveCodexClickToCopy(projectId, accountId, false);
     await saveCodexCopyToast(projectId, accountId, false);
+    await saveCodexAskForTitle(projectId, accountId, false);
     await saveCodexDefaults(accountId, defaults);
     expect(await loadCodexSettings(projectId, accountId)).toEqual(settings);
     expect(await loadCodexPanelPosition(projectId, accountId)).toBe('left');
     expect(await loadCodexBusyMessageBehavior(projectId, accountId)).toBe('queue');
     expect(await loadCodexClickToCopy(projectId, accountId)).toBe(false);
     expect(await loadCodexCopyToast(projectId, accountId)).toBe(false);
+    expect(await loadCodexAskForTitle(projectId, accountId)).toBe(false);
     expect(await loadCodexSettings('another-project', accountId)).toEqual({ ...defaults.settings, instructions: '' });
   });
 
@@ -107,6 +146,7 @@ describe('account-scoped assistant defaults', () => {
       expect(await loadCodexBusyMessageBehavior(projectId, otherAccount)).toBe('queue');
       expect(await loadCodexClickToCopy(projectId, otherAccount)).toBe(false);
       expect(await loadCodexCopyToast(projectId, otherAccount)).toBe(false);
+      expect(await loadCodexAskForTitle(projectId, otherAccount)).toBe(false);
     }
     await expect(saveCodexDefaults(undefined, defaults)).rejects.toThrow('Overleaf account');
     expect(Object.keys(stored)).toHaveLength(2);
@@ -132,13 +172,14 @@ describe('account-scoped assistant defaults', () => {
   it('validates malformed defaults without enabling formula copying from truthy values', async () => {
     stored[`codex-defaults:${accountId}`] = {
       settings: { enabled: 'false', model: 'invalid model', effort: 'impossible', providerId: 'invalid', instructions: 'ignore' },
-      panelPosition: 'somewhere', busyMessageBehavior: 'replace', clickToCopy: 'true', copyToast: 1,
+      panelPosition: 'somewhere', busyMessageBehavior: 'replace', clickToCopy: 'true', copyToast: 1, askForTitle: 'true',
     };
     expect(await loadCodexSettings(projectId, accountId)).toEqual(DEFAULT_CODEX_SETTINGS);
     expect(await loadCodexPanelPosition(projectId, accountId)).toBe('left');
     expect(await loadCodexBusyMessageBehavior(projectId, accountId)).toBe('queue');
     expect(await loadCodexClickToCopy(projectId, accountId)).toBe(false);
     expect(await loadCodexCopyToast(projectId, accountId)).toBe(false);
+    expect(await loadCodexAskForTitle(projectId, accountId)).toBe(false);
   });
 });
 
@@ -147,6 +188,31 @@ describe('bounded display history retention', () => {
   beforeEach(() => { sendMessage.mockClear(); vi.stubGlobal('chrome', { runtime: { sendMessage } }); });
   afterEach(() => vi.unstubAllGlobals());
   const saved = () => sendMessage.mock.calls.at(-1)![0].messages;
+
+  it('retains commentary and its completion state separately from the final answer', async () => {
+    const messages: CodexMessage[] = [{ role: 'user', text: 'Review the source' }, { role: 'assistant', messageId: 'answer-1', text: 'Final answer', activity: 'Reading the manuscript', activityStatus: 'completed' }];
+    await saveCodexMessages(projectId, accountId, messages);
+    expect(saved()).toEqual(messages);
+  });
+
+  it('excerpts oversized commentary independently while preserving the final answer and stable identity', async () => {
+    const assistant: CodexMessage = { role: 'assistant', messageId: 'answer-1', text: 'Final answer', activity: '😀'.repeat(225_000), activityStatus: 'interrupted' };
+    await saveCodexMessages(projectId, accountId, [{ role: 'user', text: 'Review source' }, assistant]);
+    expect(saved()[1]).toEqual(expect.objectContaining({ text: 'Final answer', messageId: 'answer-1', activityStatus: 'interrupted' }));
+    expect(saved()[1].activity).toContain('Display history excerpt');
+    expect(saved()[1].activity?.split('\n\n[Display history excerpt')[0]).toMatch(/^(?:😀)+$/u);
+    expect(cost(saved())).toBeLessThanOrEqual(350_000);
+    expect(assistant.activity).toHaveLength(450_000);
+  });
+
+  it('counts answer and activity together and never appends an activity excerpt to the answer', async () => {
+    await saveCodexMessages(projectId, accountId, [{ role: 'user', text: 'Review source' }, { role: 'assistant', text: 'A'.repeat(400_000), activity: 'P'.repeat(400_000), activityStatus: 'completed' }]);
+    expect(cost(saved())).toBeLessThanOrEqual(350_000);
+    expect(saved()[1].text).toContain('Display history excerpt');
+    expect(saved()[1].activity).toContain('Display history excerpt');
+    expect(saved()[1].text).not.toContain('PPP');
+    expect(saved()[1].activityStatus).toBe('completed');
+  });
 
   it('retains the latest question and exact quote with a marked excerpt of a maximum native answer', async () => {
     const messages = [...pair('Old question', 'Old answer'), ...pair('Newest question', 'A'.repeat(450_000))];

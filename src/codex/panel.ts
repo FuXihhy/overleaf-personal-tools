@@ -1,21 +1,26 @@
 import { createExtensionContext, type ExtensionContext } from '../extension-context';
 import { getLocale, observeLocale } from '../i18n';
 import { emptyIndex, type ProjectIndex } from '../core/types';
-import type { CodexSelection, CodexAnswerQuote } from './types';
+import { codexAccessMode, type CodexAccessMode, type CodexSelection, type CodexAnswerQuote, type CodexMessage } from './types';
+import { codexAccessLabel, panelText } from '../settings/messages';
+import { desktopChatHint } from './catalogue';
 import { codexPanelStyles } from './panel-styles';
 import { renderAssistantMessage, getRenderedMathSource } from './message-renderer';
 import { copyRenderedMathSelection, readRenderedSelection, writeClipboardText } from './clipboard';
 import { mathFeedbackStyles, createMathSelectionFeedback, createFormulaCopyToast } from './selection-feedback';
 import type { QueuedPrompt, CapturedPrompt } from './prompt-queue';
+import { createConversationTitle } from './conversation-title';
 import { createConversationHistory, type CodexConversationPage } from './conversation-history';
+import type { ConversationMetadataStore } from './conversation-metadata';
 export type { CodexPanelConversation, CodexConversationPage } from './conversation-history';
 
-export interface CodexPanelMessage { messageId?: string; role: 'user' | 'assistant'; text: string; selection?: CodexSelection; answerQuote?: CodexAnswerQuote }
+export interface CodexPanelMessage extends CodexMessage {}
 export interface CodexConnectionState {
   state: 'unknown' | 'checking' | 'connected' | 'reconnecting' | 'offline' | 'auth-required';
   message?: string;
   detail?: string;
   connectionKind?: 'standalone';
+  desktopBlocked?: boolean;
   projectReaderReady?: boolean;
   readerError?: string;
   checkedAt?: number;
@@ -24,7 +29,7 @@ export interface CodexPanelOptions {
   projectId: string;
   position?: 'left' | 'right';
   onPositionChange?(position: 'left' | 'right'): void | Promise<void>;
-  getSettings(): { enabled: boolean; contextMode?: 'selection' | 'project'; clickToCopy?: boolean; copyToast?: boolean; providerId?: string; providerName?: string; busyMessageBehavior?: 'queue' | 'steer' };
+  getSettings(): { enabled: boolean; contextMode?: 'selection' | 'project'; accessMode?: CodexAccessMode; activeAccessMode?: CodexAccessMode; clickToCopy?: boolean; copyToast?: boolean; askForTitle?: boolean; providerId?: string; providerName?: string; busyMessageBehavior?: 'queue' | 'steer' };
   onVisibilityChange?(open: boolean): void;
   getIndex?(): ProjectIndex;
   onSend(question: string, selection?: CodexSelection, answerQuote?: CodexAnswerQuote): Promise<void>;
@@ -38,6 +43,7 @@ export interface CodexPanelOptions {
   onOpenSettings?(): void;
   onReconnect?(): void | Promise<void>;
   onListConversations?(cursor?: string): Promise<CodexConversationPage>;
+  getConversationMetadata?(): ConversationMetadataStore | undefined;
   onSelectConversation?(id: string): Promise<void>;
   onOpenConversationInCodex?(id: string): Promise<void>;
   onLoadOlderMessages?(): Promise<void>;
@@ -51,9 +57,10 @@ const labels = {
     cacheStale: 'Recent edits may not be in the project cache yet. To sync manually, go to Settings → Extension → Codex Assistant → Sync project cache.',
     cacheError: 'The project cache could not be read or restored. Sync it manually in Settings → Extension → Codex Assistant → Sync project cache.',
     dismissCacheNotice: 'Dismiss this notice',
+    copyCode: 'Copy code',
     removeSelection: 'Remove selected passage', selected: 'Selected passage', user: 'You',
     quoteAnswer: 'Quote selected text', answerSource: 'Codex answer', removeAnswerQuote: 'Remove quoted answer', expandAnswerQuote: 'Show full quoted answer', collapseAnswerQuote: 'Collapse quoted answer',
-    thinking: 'Thinking…', resize: 'Resize Codex Assistant', failed: 'Unable to send the message.',
+    thinking: 'Thinking…', completed: 'Completed', interrupted: 'Stopped', resize: 'Resize Codex Assistant', failed: 'Unable to send the message.',
     newFailed: 'Unable to start a new conversation.', selectionSource: 'Selected source',
     goToSource: 'Go to source', sourceLoading: 'Finding the quoted message…', sourceMissing: 'The quoted source is no longer available in this conversation.', sourceAmbiguous: 'Several messages match this quote. The original cannot be identified safely.', sourceBusy: 'The source is in earlier messages. Try again when the current reply finishes.', sourceMore: 'The source is further back. Load earlier messages, then try again.', sourceFailed: 'Unable to return to the quoted source.',
     expandSelection: 'Show full selected passage', collapseSelection: 'Collapse selected passage', latest: 'Jump to latest',
@@ -64,9 +71,10 @@ const labels = {
     cacheStale: '检测到修改，项目缓存可能尚未同步。请前往 Settings → Extension → Codex Assistant → Sync project cache 手动同步。',
     cacheError: '项目缓存读取或恢复失败。请前往 Settings → Extension → Codex Assistant → Sync project cache 手动同步。',
     dismissCacheNotice: '关闭本次提示',
+    copyCode: '复制代码',
     removeSelection: '移除引用选区', selected: '已引用选区', user: '你',
     quoteAnswer: '引用所选内容', answerSource: 'Codex 回答', removeAnswerQuote: '移除回答引用', expandAnswerQuote: '展开完整回答引用', collapseAnswerQuote: '收起回答引用',
-    thinking: '正在思考…', resize: '调整 Codex Assistant 宽度', failed: '暂时无法发送问题。',
+    thinking: '正在思考…', completed: '已完成', interrupted: '已停止', resize: '调整 Codex Assistant 宽度', failed: '暂时无法发送问题。',
     newFailed: '暂时无法新建对话。', selectionSource: '选中的原文',
     goToSource: '回到引用位置', sourceLoading: '正在查找被引用的消息…', sourceMissing: '当前对话中已找不到这条引用的原始消息。', sourceAmbiguous: '有多条消息与引用相同，无法确定原始位置。', sourceBusy: '引用位于更早的消息中，请在当前回复完成后重试。', sourceMore: '引用位于更早的历史中，请加载更早的消息后重试。', sourceFailed: '暂时无法回到引用位置。',
     expandSelection: '展开完整选区', collapseSelection: '收起选区', latest: '回到最新回复',
@@ -134,8 +142,9 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   let themeBody: HTMLElement | undefined;
   let formulaClickTimer: ReturnType<typeof setTimeout> | undefined;
   let formulaGesture: { formula: HTMLElement; x: number; y: number; dragged: boolean } | undefined;
-  const copyTimers = new Set<ReturnType<typeof setTimeout>>();
-  type Message = CodexPanelMessage & { element: HTMLElement; body: HTMLElement; roleName: HTMLElement; activity: HTMLElement; quote?: HTMLDetailsElement; answerCard?: HTMLDetailsElement; copy?: HTMLButtonElement; expand?:HTMLButtonElement; userExpanded?:boolean; dispose?: () => void };
+  const copyTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+  let codeBlockId = 0;
+  type Message = CodexPanelMessage & { element: HTMLElement; body: HTMLElement; roleName: HTMLElement; activityIndicator: HTMLElement; process?: HTMLDetailsElement; processSummary?: HTMLElement; processBody?: HTMLElement; renderedText?: string; renderedActivity?: string; renderedActivityState?: string; disposeActivity?: () => void; quote?: HTMLDetailsElement; answerCard?: HTMLDetailsElement; copy?: HTMLButtonElement; expand?:HTMLButtonElement; userExpanded?:boolean; dispose?: () => void };
   const messages: Message[] = [];
   const userSizeObserver=typeof ResizeObserver==='undefined'?undefined:new ResizeObserver(entries=>{for(const entry of entries){const message=messages.find(message=>message.body===entry.target);if(message)updateUserOverflow(message);}});
   const baselineIndex = emptyIndex();
@@ -144,6 +153,10 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   let renderer: Promise<typeof import('../preview/render')> | undefined;
   const text = () => labels[getLocale()];
   const alive = () => !destroyed && context.alive();
+  // The website shares the DOM with this panel. In a real extension only
+  // browser-generated interaction may authorize sending or changing the queue.
+  const installed = context.alive() && typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function';
+  const userAction = (event: Event) => alive() && (event.isTrusted || (!installed && codexAccessMode(options.getSettings()) === 'project'));
   const style = node('style'); style.dataset.optCodexStyle = ''; style.textContent = codexPanelStyles + mathFeedbackStyles;
   const button = node('button', 'ide-rail-tab-link nav-link');
   button.id = 'opt-codex-tab'; button.type = 'button'; button.setAttribute('role', 'tab');
@@ -158,6 +171,30 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const iconButton = (name: IconName) => {
     const control = node('button', 'opt-codex-icon-button'); control.type = 'button'; control.append(icon(name)); return control;
   };
+  // Dismissal affects presentation only. Semantic state and retry/admission
+  // rules remain with their owners; unchanged polling cannot reopen a notice.
+  function dismissibleNotice(className: string) {
+    const element = node('div', className + ' opt-codex-dismissible-notice'); element.hidden = true;
+    element.setAttribute('role', 'status'); element.setAttribute('aria-live', 'polite');
+    const content = node('span', 'opt-codex-notice-text');
+    const dismiss = iconButton('close'); dismiss.classList.add('opt-codex-notice-dismiss');
+    element.append(content, dismiss); bindTooltip(dismiss);
+    let currentKey: string | undefined, dismissed = false;
+    dismiss.addEventListener('click', () => {
+      if (!alive() || element.hidden) return;
+      const restoreFocus = document.activeElement === dismiss;
+      hideTooltip(); dismissed = true;
+      withViewport(() => { element.hidden = true; });
+      if (restoreFocus) input.focus({ preventScroll: true });
+    });
+    return { element, reset() { currentKey = undefined; }, update(value: string, key: string, visible = true) {
+      if (key !== currentKey) { currentKey = key; dismissed = false; }
+      if (content.textContent !== value) content.textContent = value;
+      if (dismiss.getAttribute('aria-label') !== text().dismissCacheNotice) setLabel(dismiss, text().dismissCacheNotice);
+      const hidden = !visible || !value || dismissed;
+      if (element.hidden !== hidden) element.hidden = hidden;
+    } };
+  }
   const newChat = iconButton('new'), historyButton = iconButton('history'), backButton = iconButton('back'), settings = iconButton('settings'), closeButton = iconButton('close');
   const positionButton = iconButton('position'); positionButton.hidden = !options.onPositionChange;
   historyButton.hidden = !options.onListConversations || !options.onSelectConversation; backButton.hidden = true;
@@ -171,8 +208,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const empty = node('p', 'opt-codex-empty'); transcript.append(earlier, empty);
   const latest = node('button', 'opt-codex-latest'); latest.type = 'button'; latest.hidden = true; history.append(transcript, latest);
   const compose = node('form', 'opt-codex-compose');
-  const remoteStatus = node('div', 'opt-codex-remote-status'); remoteStatus.hidden = true;
-  remoteStatus.setAttribute('role', 'status'); remoteStatus.setAttribute('aria-live', 'polite');
+  let trustedDraft = '';
+  const remoteNotice = dismissibleNotice('opt-codex-remote-status'), remoteStatus = remoteNotice.element;
   const cacheNotice = node('div', 'opt-codex-cache-notice'); cacheNotice.hidden = true;
   cacheNotice.setAttribute('role', 'status'); cacheNotice.setAttribute('aria-live', 'polite'); cacheNotice.setAttribute('aria-atomic', 'true');
   const cacheNoticeText = node('span', 'opt-codex-cache-notice-text');
@@ -198,7 +235,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const input = node('textarea'); input.id = 'opt-codex-input'; input.name = 'question'; input.rows = 3; input.maxLength = 16_000;
   const inputLabel = node('label', 'opt-codex-input-label'); inputLabel.htmlFor = input.id;
   const actions = node('div', 'opt-codex-input-actions');
-  const status = node('span', 'opt-codex-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+  const statusNotice = dismissibleNotice('opt-codex-status'), status = statusNotice.element;
+  function beginStatusAction() { statusMessage = ''; statusNotice.reset(); }
   const connection = node('button', 'opt-codex-connection'); connection.type = 'button';
   const connectionDot = node('span', 'opt-codex-connection-dot'); connectionDot.setAttribute('aria-hidden', 'true');
   const connectionLabel = node('span', 'opt-codex-connection-label'); connection.append(connectionDot, connectionLabel);
@@ -206,7 +244,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   connectionAnnouncement.setAttribute('role', 'status'); connectionAnnouncement.setAttribute('aria-live', 'polite'); connectionAnnouncement.setAttribute('aria-atomic', 'true');
   const send = iconButton('send'), stop = iconButton('stop'); send.type = 'submit';
   const submitActions = node('div', 'opt-codex-submit-actions');
-  const sourceNotice = node('div', 'opt-codex-source-notice'); sourceNotice.hidden = true; sourceNotice.setAttribute('role', 'status'); sourceNotice.setAttribute('aria-live', 'polite');
+  const sourceMessage = dismissibleNotice('opt-codex-source-notice'), sourceNotice = sourceMessage.element;
   submitActions.append(send, stop); actions.append(status, connection, connectionAnnouncement, submitActions); inputWrap.append(inputLabel, input, actions); compose.append(remoteStatus, cacheNotice, queueView, quoteSelected, selectionCard, answerCard, sourceNotice, inputWrap);
   const resize = node('div', 'opt-codex-resize'); resize.tabIndex = 0;
   resize.setAttribute('role', 'separator'); resize.setAttribute('aria-orientation', 'vertical');
@@ -215,8 +253,14 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const selectionFeedback=createMathSelectionFeedback(transcript,{enabled:()=>alive() && isOpen && !showingConversations});
   const copyToast=createFormulaCopyToast(panel);
   const tooltip = node('div', 'opt-codex-tooltip'); tooltip.id = 'opt-codex-tooltip'; tooltip.setAttribute('role', 'tooltip'); tooltip.hidden = true;
+  const titleNotice = dismissibleNotice('opt-codex-title-notice');
+  compose.prepend(titleNotice.element);
+  const conversationTitle = createConversationTitle(panel, () => options.getConversationMetadata?.(), message => {
+    if (alive()) titleNotice.update(message, message);
+  });
   const conversations = options.onListConversations && options.onSelectConversation ? createConversationHistory({
     list: options.onListConversations, select: options.onSelectConversation, openInCodex: options.onOpenConversationInCodex,
+    metadata: options.getConversationMetadata, hideTooltip, onTitleChange: conversationTitle.applyAlias,
     canOpenInCodex: () => !options.getSettings().providerId,
     onSelected: changed => { showConversation(); if (changed) { followLatest = true; scrollToLatest(); } },
     onSwitching: value => { historySwitching = value; updateLabels(); }, bindTooltip,
@@ -242,14 +286,14 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     target.setAttribute('aria-describedby', tooltip.id);
   }
   function bindTooltip(target: HTMLElement, right = false) {
-    target.addEventListener('pointerenter', () => { hideTooltip(); tooltipTimer = setTimeout(() => showTooltip(target, right), 250); });
+    target.addEventListener('pointerenter', () => { hideTooltip(); tooltipTimer = setTimeout(() => showTooltip(target, right), header.contains(target) ? 100 : 250); });
     target.addEventListener('pointerleave', hideTooltip);
     target.addEventListener('focus', () => showTooltip(target, right));
     target.addEventListener('blur', hideTooltip);
     target.addEventListener('click', hideTooltip);
     target.addEventListener('keydown', event => { if (event.key === 'Escape') hideTooltip(); });
   }
-  for (const control of [newChat, historyButton, backButton, positionButton, settings, closeButton, dismissCacheNotice, removeSelection, send, stop, connection, selectionLabel, answerLabel, removeAnswer, revealSelection, revealAnswer, resize]) bindTooltip(control);
+  for (const control of [conversationTitle.button, newChat, historyButton, backButton, positionButton, settings, closeButton, dismissCacheNotice, removeSelection, send, stop, connection, selectionLabel, answerLabel, removeAnswer, revealSelection, revealAnswer, resize]) bindTooltip(control);
   bindTooltip(button, true);
   function setLabel(control: HTMLElement, value: string) { control.setAttribute('aria-label', value); control.removeAttribute('title'); }
   function cancelFormulaClick() { clearTimeout(formulaClickTimer); formulaClickTimer = undefined; formulaGesture = undefined; }
@@ -263,26 +307,95 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     copyNotice.textContent = copied ? text().copied : text().copyFailed;
     formula.dataset.copyFeedback = copied ? 'copied' : 'error';
     if(copied && options.getSettings().copyToast)copyToast.show(formula,getLocale()==='zh'?'公式已复制':'Formula copied');
-    const timer = setTimeout(() => { copyTimers.delete(timer); delete formula.dataset.copyFeedback; copyNotice.textContent = ''; }, 1100);
-    copyTimers.add(timer);
+    clearTimeout(copyTimers.get(formula));
+    copyTimers.set(formula, setTimeout(() => {
+      copyTimers.delete(formula); delete formula.dataset.copyFeedback;
+      if (!copyTimers.size) copyNotice.textContent = '';
+    }, 1100));
+  }
+  function labelCopyButton(control: HTMLButtonElement, t = text()) {
+    const label = control.classList.contains('opt-codex-code-copy') ? t.copyCode : t.copySource;
+    setLabel(control, control.dataset.copied ? t.copied : control.dataset.copyFailed ? t.copyFailed : label);
   }
   async function copyValue(value: string, control: HTMLButtonElement) {
-    try {
-      await writeClipboardText(value); if (!alive() || !control.isConnected) return;
-      control.dataset.copied = 'true'; setLabel(control, text().copied);
-      control.replaceChildren(icon('check'));
-      showTooltip(control, false);
-      const timer = setTimeout(() => {
-        copyTimers.delete(timer); delete control.dataset.copied;
-        if (!alive()) return;
-        control.replaceChildren(icon('copy'));
-        hideTooltip(); updateLabels();
-      }, 1500); copyTimers.add(timer);
-    } catch { if (alive()) { statusMessage = text().copyFailed; updateLabels(); } }
+    if (!value) return;
+    copyNotice.textContent = '';
+    let copied = true;
+    try { await writeClipboardText(value); } catch { copied = false; }
+    if (!alive() || !control.isConnected) return;
+    clearTimeout(copyTimers.get(control));
+    delete control.dataset.copied; delete control.dataset.copyFailed;
+    control.dataset[copied ? 'copied' : 'copyFailed'] = 'true';
+    labelCopyButton(control);
+    copyNotice.textContent = control.getAttribute('aria-label');
+    control.replaceChildren(icon(copied ? 'check' : 'copy'));
+    showTooltip(control, false);
+    copyTimers.set(control, setTimeout(() => {
+      copyTimers.delete(control); delete control.dataset.copied; delete control.dataset.copyFailed;
+      if (!alive()) return;
+      control.replaceChildren(icon('copy')); labelCopyButton(control);
+      if (tooltipTarget === control) hideTooltip();
+      if (!copyTimers.size) copyNotice.textContent = '';
+    }, copied ? 1500 : 3000));
+  }
+  function mountCodeCopy(pre: HTMLPreElement) {
+    const top = node('div', 'opt-codex-code-tools'), bottom = node('div', 'opt-codex-code-tools');
+    top.dataset.language = pre.firstElementChild?.getAttribute('data-language') || '';
+    pre.id = 'opt-codex-code-' + ++codeBlockId;
+    const buttons = [top, bottom].map(row => {
+      const control = iconButton('copy'); control.classList.add('opt-codex-code-copy');
+      labelCopyButton(control); bindTooltip(control); row.append(control);
+      control.setAttribute('command', '--copy'); control.setAttribute('commandfor', pre.id);
+      return control;
+    });
+    // Read the live code at activation, including any text streamed since mount.
+    const copy = (control: HTMLButtonElement) => void copyValue(pre.textContent || '', control);
+    if ('CommandEvent' in window && 'commandForElement' in HTMLButtonElement.prototype) {
+      pre.addEventListener('command', event => {
+        const { command, source } = event as Event & { command: string; source: HTMLButtonElement };
+        if (command === '--copy' && buttons.includes(source)) copy(source);
+      });
+    } else {
+      for (const control of buttons) control.addEventListener('click', () => copy(control));
+    }
+    pre.before(top); pre.after(bottom);
   }
   function location(selection: CodexSelection) {
     const lines = selection.startLine === selection.endLine ? String(selection.startLine) : `${selection.startLine}–${selection.endLine}`;
     return selection.path ? `${selection.path} · ${lines}` : text().selected;
+  }
+  function renderSelectionCard(t = text()) {
+    selectionCard.hidden = !selected;
+    if (!selected) {
+      if (tooltipTarget && selectionCard.contains(tooltipTarget)) hideTooltip();
+      return;
+    }
+    selectionLabel.textContent = location(selected);
+    setLabel(selectionLabel, selectionExpanded ? t.collapseSelection : t.expandSelection);
+    selectionLabel.setAttribute('aria-expanded', String(selectionExpanded));
+    selectionCard.classList.toggle('expanded', selectionExpanded);
+    selectionSource.textContent = selected.text;
+    selectionSource.setAttribute('aria-label', t.selectionSource);
+    if (tooltipTarget === selectionLabel && !tooltip.hidden) tooltip.textContent = selectionLabel.getAttribute('aria-label');
+  }
+  function setSelection(value?: CodexSelection) {
+    if (!alive() || !value?.text) return;
+    const previous = selected;
+    const samePassage = previous?.path === value.path && previous.text === value.text;
+    const sameLabel = samePassage && previous.startLine === value.startLine && previous.endLine === value.endLine;
+    if (sameLabel && previous.from === value.from && previous.to === value.to &&
+        previous.before === value.before && previous.after === value.after) return;
+    selected = { ...value };
+    // A passage can move on the same line without changing the visible card.
+    // Keep its new offsets and context for Send and Go to source.
+    if (sameLabel) return;
+    if (!samePassage) selectionExpanded = false;
+    withViewport(renderSelectionCard);
+  }
+  function clearSelection() {
+    if (!alive() || !selected) return;
+    selected = undefined;
+    withViewport(renderSelectionCard);
   }
   function updateFollowing() { latest.hidden = followLatest || !messages.length || !!quoteCandidate; }
   let historyProviderId: string | undefined;
@@ -296,21 +409,29 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const zh = getLocale() === 'zh', projectMode=options.getSettings().contextMode==='project';
     const cacheBlocked=projectMode&&cacheNoticeKind==='error';
     const readerBlocked=projectMode&&!providerId&&connectionState.state==='connected'&&connectionState.projectReaderReady!==true;
-    const blocked=(cacheBlocked||readerBlocked)&&!['offline','auth-required'].includes(connectionState.state);
+    const desktopBlocked=!providerId && connectionState.desktopBlocked;
+    const blocked=(cacheBlocked||readerBlocked||desktopBlocked)&&!['offline','auth-required'].includes(connectionState.state);
     const words = zh
-      ? { unknown: '未检查', checking: '检查中', connected: providerId?'已连接':'本机后台已检查', reconnecting: '重连中', offline: '连接中断', 'auth-required': '请登录',blocked:cacheBlocked?'项目同步失败':connectionState.projectReaderReady===false?'项目读取不可用':'项目读取待检查' }
-      : { unknown: 'Not checked', checking: 'Checking', connected: providerId?'Connected':'Local service checked', reconnecting: 'Reconnecting', offline: 'Disconnected', 'auth-required': 'Sign in',blocked:cacheBlocked?'Project sync failed':connectionState.projectReaderReady===false?'Project reader unavailable':'Project reader not verified' };
+      ? { unknown: '未检查', checking: '检查中', connected: providerId?'已连接':'本机后台已检查', reconnecting: '重连中', offline: '连接中断', 'auth-required': '请登录',blocked:desktopBlocked?'桌面对话暂不可用':cacheBlocked?'项目同步失败':connectionState.projectReaderReady===false?'项目读取不可用':'项目读取待检查' }
+      : { unknown: 'Not checked', checking: 'Checking', connected: providerId?'Connected':'Local service checked', reconnecting: 'Reconnecting', offline: 'Disconnected', 'auth-required': 'Sign in',blocked:desktopBlocked?'Desktop chat unavailable':cacheBlocked?'Project sync failed':connectionState.projectReaderReady===false?'Project reader unavailable':'Project reader not verified' };
     const state = blocked?'blocked':connectionState.state;
     const label = `${assistantName()} · ${!blocked&&connectionState.message?.slice(0, 80) || words[state]}`;
     const disabled = !options.onReconnect || reconnectPending || connectionState.state === 'checking' || connectionState.state === 'reconnecting';
     connection.dataset.state = state; connection.setAttribute('aria-disabled', String(disabled));
     if (connectionLabel.textContent !== label) connectionLabel.textContent = label;
     setLabel(connection, label);
-    const serviceDetail=!providerId&&connectionState.connectionKind==='standalone'
+    const serviceDetail=desktopBlocked
+      ? desktopChatHint(getLocale())
+      : !providerId&&connectionState.connectionKind==='standalone'
       ? zh?'已检查扩展启动的独立 Codex CLI 后台，与 Codex 桌面窗口是否打开无关。此检查未运行模型推理，也不代表当前问题已经成功发送。':'Checked the independent Codex CLI service started by this extension. It does not depend on the Codex desktop window being open. This check did not run model inference or confirm that the current question was sent.' : '';
     const blockedDetail=cacheBlocked?text().cacheError:readerBlocked?connectionState.readerError||(zh?'本机连接尚未验证项目读取工具，请更新辅助程序后重新检查。普通上下文仍可使用。':'The local connection has not verified project reading tools. Update the helper and check again. Normal context remains available.') : '';
     const checked=connectionState.checkedAt!==undefined?(zh?'最近检查：':'Last checked: ')+new Date(connectionState.checkedAt).toLocaleString():'';
-    connection.dataset.tooltip = [blockedDetail,connectionState.detail?.slice(0, 800),serviceDetail,checked, options.onReconnect && !disabled ? zh ? '点击重新检查连接' : 'Click to check the connection again' : ''].filter(Boolean).join('\n') || label;
+    const locale = getLocale(), settings = options.getSettings(), mode = codexAccessMode(settings);
+    const access = providerId ? '' : settings.activeAccessMode && settings.activeAccessMode !== mode
+      ? (zh ? '本轮 · ' : 'Current turn · ') + codexAccessLabel(locale, settings.activeAccessMode)
+        + (zh ? '\n下一轮 · ' : '\nNext turn · ') + codexAccessLabel(locale, mode)
+      : panelText(locale, 'codexAccessMode') + ' · ' + codexAccessLabel(locale, mode);
+    connection.dataset.tooltip = [blockedDetail,connectionState.detail?.slice(0, 800),access,serviceDetail,checked, options.onReconnect && !disabled ? zh ? '点击重新检查连接' : 'Click to check the connection again' : ''].filter(Boolean).join('\n') || label;
     // Only meaningful settled transitions are announced. Spinner states and
     // changing retry details stay visual, so streaming updates cannot chatter.
     if (['connected', 'offline', 'auth-required','blocked'].includes(state)) {
@@ -335,21 +456,27 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const providerId=options.getSettings().providerId;
     updateConnection();
     const customProvider=!!providerId;
-    if(historyProviderId!==providerId){historyProviderId=providerId;cancelSourceNavigation();conversations?.update();}
+    if(historyProviderId!==providerId){historyProviderId=providerId;conversationTitle.resetSource();cancelSourceNavigation();conversations?.resetSource();}
     setLabel(newChat, t.newChat); setLabel(settings, t.settings); setLabel(closeButton, t.close);
-    setLabel(historyButton, t.history); setLabel(backButton, t.back); title.textContent = showingConversations ? t.history : customProvider ? assistantName() : 'Codex Assistant';
+    setLabel(historyButton, t.history); setLabel(backButton, t.back);
+    if (showingConversations || !options.getConversationMetadata) {
+      const label = showingConversations ? t.history : customProvider ? assistantName() : 'Codex Assistant';
+      if (title.firstElementChild || title.textContent !== label) title.textContent = label;
+    } else {
+      if (!title.contains(conversationTitle.button)) title.replaceChildren(conversationTitle.button);
+      conversationTitle.render();
+    }
     setLabel(positionButton, position === 'left' ? t.moveRight : t.moveLeft); positionButton.disabled = moving;
     positionButton.dataset.position = position;
     historyButton.hidden = !conversations || showingConversations; backButton.hidden = !showingConversations;
     historyButton.disabled = queued.length > 0 || busy || sending || historySwitching || loadingOlder || !!historyPaging.loading;
     backButton.disabled = historySwitching;
     const isGenerating = generating();
-    remoteStatus.hidden = remoteState === 'idle';
     const remoteText = remoteState === 'active' ? customProvider ? (getLocale()==='zh' ? '正在回复…' : 'Replying…') : t.remoteActive : remoteState === 'unknown' ? remoteSyncPending ? t.remotePending : t.remoteUnknown : '';
     // Lock contention is ordinary waiting, not a repeating error announcement.
     remoteStatus.setAttribute('aria-live',remoteSyncPending?'off':'polite');
     if(remoteSyncPending)remoteStatus.removeAttribute('role');else remoteStatus.setAttribute('role','status');
-    if(remoteStatus.textContent!==remoteText)remoteStatus.textContent=remoteText;
+    remoteNotice.update(remoteText, JSON.stringify([providerId, remoteState, remoteSyncPending]));
     const cacheText = cacheNoticeKind === 'stale' ? t.cacheStale : cacheNoticeKind === 'error' ? t.cacheError : cacheNoticeKind === 'saved' ? t.cacheSaved : '';
     // Meaningful state changes are announced once; streamed/status updates must
     // not repeatedly replace this persistent guidance or steal input focus.
@@ -364,16 +491,17 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     renderQueue();
     latest.textContent = `↓ ${t.latest}`; input.placeholder = customProvider && getLocale()==='zh' ? '针对项目提问…' : t.input; inputLabel.textContent=input.placeholder; input.setAttribute('aria-label', input.placeholder); empty.textContent = t.empty;
     // Progress belongs beside the active assistant's name, never below the draft.
-    status.textContent = busy ? '' : statusMessage; status.hidden = busy || !statusMessage;
+    statusNotice.update(statusMessage, statusMessage, !busy);
     const active = messages.at(-1);
     for (const message of messages) {
       message.roleName.textContent = message.role === 'user' ? t.user : assistantName();
       const working = isGenerating && message === active && message.role === 'assistant';
-      message.activity.hidden = !working; message.activity.textContent = working ? statusMessage || t.thinking : '';
+      message.activityIndicator.hidden = !working; message.activityIndicator.textContent = working ? statusMessage || t.thinking : '';
+      updateProcessLabel(message);
       if (message.quote) message.quote.setAttribute('aria-label', t.selectionSource);
       if (message.answerCard) { message.answerCard.setAttribute('aria-label', answerSourceLabel()); message.answerCard.querySelector('summary > span')!.textContent = answerSourceLabel(); }
       if(message.expand){message.expand.textContent=message.userExpanded?t.showLess:t.showMore;message.expand.setAttribute('aria-expanded',String(!!message.userExpanded));}
-      if (message.copy) { setLabel(message.copy, message.copy.dataset.copied ? t.copied : t.copySource); message.copy.disabled = !message.text; }
+      if (message.copy) { labelCopyButton(message.copy, t); message.copy.disabled = !message.text; }
     }
     send.disabled = submissionBlocked();
     removeSelection.disabled = busy && busyKind === 'history';
@@ -387,7 +515,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     quoteSelected.textContent = t.quoteAnswer;
     quoteSelected.hidden = !quoteCandidate || !isOpen || showingConversations;
     quoteSelected.disabled = historySwitching || busy && busyKind === 'history';
-    sourceNotice.textContent = sourceError || (sourceState ? t[sourceState] : ''); sourceNotice.hidden = !sourceNotice.textContent;
+    sourceMessage.update(sourceError || (sourceState ? t[sourceState] : ''), JSON.stringify([sourceRequest, sourceState, sourceError]));
     for (const control of panel.querySelectorAll<HTMLButtonElement>('.opt-codex-source-button')) {
       setLabel(control, t.goToSource);
       control.disabled = historySwitching || busy && busyKind === 'history' || sourceLoading || control.dataset.sourceKind === 'manuscript' && !options.onRevealSource;
@@ -399,15 +527,10 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       answerLabel.setAttribute('aria-expanded', String(answerQuoteExpanded)); answerCard.classList.toggle('expanded', answerQuoteExpanded);
       answerSource.textContent = answerQuote.text; answerSource.setAttribute('aria-label', answerSourceLabel());
     }
-    selectionCard.hidden = !selected;
-    if (selected) {
-      selectionLabel.textContent = location(selected); setLabel(selectionLabel, selectionExpanded ? t.collapseSelection : t.expandSelection);
-      selectionLabel.setAttribute('aria-expanded', String(selectionExpanded)); selectionCard.classList.toggle('expanded', selectionExpanded);
-      selectionSource.textContent = selected.text; selectionSource.setAttribute('aria-label', t.selectionSource);
-    }
+    renderSelectionCard(t);
     updateFollowing();
     if (tooltipTarget?.matches(':disabled')) hideTooltip();
-    else if (tooltipTarget && !tooltip.hidden) tooltip.textContent = tooltipTarget.getAttribute('aria-label') || '';
+    else if (tooltipTarget && !tooltip.hidden) tooltip.textContent = tooltipTarget.dataset.tooltip || tooltipTarget.getAttribute('aria-label') || '';
   }
   function updateTheme() {
     const rail = document.querySelector<HTMLElement>('nav.ide-rail');
@@ -466,7 +589,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     clearQuoteCandidate(); showingConversations = true; history.hidden = true; compose.hidden = true; hideTooltip(); cancelFormulaClick();
     conversations.show(); updateLabels(); backButton.focus();
   }
-  function close() { clearQuoteCandidate(); const wasOpen = isOpen; isOpen = false; selectionFeedback.refresh();copyToast.hide();panel.hidden = true; button.classList.remove('open-rail'); button.setAttribute('aria-selected', 'false'); resizeCleanup?.(); hideTooltip(); cancelFormulaClick(); if (wasOpen) options.onVisibilityChange?.(false); }
+  function close() { conversationTitle.close(); clearQuoteCandidate(); const wasOpen = isOpen; isOpen = false; selectionFeedback.refresh();copyToast.hide();conversations?.dismissActions();panel.hidden = true; button.classList.remove('open-rail'); button.setAttribute('aria-selected', 'false'); resizeCleanup?.(); hideTooltip(); cancelFormulaClick(); if (wasOpen) options.onVisibilityChange?.(false); }
   function nativeNavigation(event: MouseEvent) {
     if (!isOpen || position === 'right' || !(event.target instanceof Element)) return;
     // Revealing a source may temporarily mount Overleaf's native file tree.
@@ -500,13 +623,17 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     sourceRequest++; sourceScrolling = false; finishSourceScroll?.();
   }
   function scrollToLatest() { interruptSourceScroll(); sourcePausedFollowing = false; transcript.scrollTop = transcript.scrollHeight; lastScrollTop = transcript.scrollTop; updateFollowing(); }
-  function withViewport(mutate: () => void) {
+  function withViewport(mutate: () => void, changedMessage?: HTMLElement) {
     if (layoutDepth) { mutate(); return; }
     const previousTop = transcript.scrollTop, bounds = transcript.getBoundingClientRect();
+    // A reply wholly below the reader can grow without moving the passage in view.
+    // Recheck on each async math update because the reader may have scrolled.
+    const belowReader = !followLatest && changedMessage?.isConnected && bounds.height > 0
+      && !changedMessage.contains(quoteCandidate?.body ?? null) && changedMessage.getBoundingClientRect().top >= bounds.bottom;
     // Prefer the first block/formula that starts inside the viewport. A tall
     // outer list item can cover the whole viewport while its own top never
     // moves as an earlier formula inside it grows, so it is not an anchor.
-    const visible = !followLatest ? [...transcript.querySelectorAll<HTMLElement>('.opt-codex-message-body p,.opt-codex-message-body pre,.opt-codex-message-body .opt-codex-math,.opt-codex-message-role')]
+    const visible = !followLatest && !belowReader ? [...transcript.querySelectorAll<HTMLElement>(':is(.opt-codex-message-body,.opt-codex-process-body) :is(p,pre,.opt-codex-math),.opt-codex-message-role,.opt-codex-process-summary')]
       .map(element => ({ element, rect: element.getBoundingClientRect() }))
       .filter(({ rect }) => rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom) : [];
     const anchor = (visible.find(({ rect }) => rect.top >= bounds.top) ?? visible.at(-1))?.element;
@@ -520,8 +647,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       // while source navigation owns the scroll; it rechecks its target below.
       if (sourceScrolling) { lastScrollTop = transcript.scrollTop; updateFollowing(); }
       else if (followLatest) scrollToLatest();
-      else {
-        transcript.scrollTop = anchor?.isConnected && anchorTop !== undefined ? previousTop + anchor.getBoundingClientRect().top - anchorTop : previousTop;
+      else if (!belowReader) {
+        transcript.scrollTop = anchor?.isConnected && anchor.getBoundingClientRect().height > 0 && anchorTop !== undefined ? previousTop + anchor.getBoundingClientRect().top - anchorTop : previousTop;
         lastScrollTop = transcript.scrollTop; updateFollowing();
       }
     }
@@ -559,9 +686,10 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const range = selection && !selection.isCollapsed && selection.rangeCount === 1 ? selection.getRangeAt(0) : undefined;
     if (range && dismissedQuoteRange && range.startContainer === dismissedQuoteRange.startContainer && range.startOffset === dismissedQuoteRange.startOffset && range.endContainer === dismissedQuoteRange.endContainer && range.endOffset === dismissedQuoteRange.endOffset) return;
     dismissedQuoteRange = undefined;
-    const message = range && messages.find(message => message.role === 'assistant' && message.body.contains(range.startContainer) && message.body.contains(range.endContainer));
-    const value = message && readRenderedSelection(message.body, range);
-    const next = value && message ? { value: { text: value, ...(message.messageId ? { messageId: message.messageId } : {}) }, body: message.body } : undefined;
+    const message = range && messages.find(message => message.role === 'assistant' && messageBodies(message).some(body => body.contains(range.startContainer) && body.contains(range.endContainer)));
+    const body = message && range && messageBodies(message).find(body => body.contains(range.startContainer) && body.contains(range.endContainer));
+    const value = body && readRenderedSelection(body, range);
+    const next = value && message && body ? { value: { text: value, ...(message.messageId ? { messageId: message.messageId } : {}) }, body } : undefined;
     if (quoteCandidate?.body === next?.body && quoteCandidate?.value.text === next?.value.text) return;
     if (next) pauseFollowing();
     withViewport(() => { quoteCandidate = next; updateLabels(); });
@@ -576,8 +704,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   quoteSelected.addEventListener('mousedown', event => event.preventDefault());
   quoteSelected.onclick = () => {
     const candidate = quoteCandidate;
-    if (!alive() || !candidate?.body.isConnected || !messages.some(message => message.role === 'assistant' && message.body === candidate.body) || quoteSelected.disabled) return;
-    answerQuote = { ...candidate.value }; answerQuoteExpanded = false; draftAnswerOrigin = messages.find(message => message.body === candidate.body); draftOriginQuote = answerQuote;
+    if (!alive() || !candidate?.body.isConnected || !messages.some(message => message.role === 'assistant' && messageBodies(message).includes(candidate.body)) || quoteSelected.disabled) return;
+    answerQuote = { ...candidate.value }; answerQuoteExpanded = false; draftAnswerOrigin = messages.find(message => messageBodies(message).includes(candidate.body)); draftOriginQuote = answerQuote;
     dismissQuoteCandidate(); cancelFormulaClick(); withViewport(updateLabels); input.focus({ preventScroll: true });
   };
   panel.addEventListener('keydown', event => { if (event.key === 'Escape') dismissQuoteCandidate(); });
@@ -623,11 +751,47 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const overflow=message.userExpanded || (message.body.clientHeight>0 ? message.body.scrollHeight>message.body.clientHeight+1 : message.text.length>240 || message.text.split('\n').length>6);
     message.expand.hidden=!overflow;
   }
+  function processState(message: Message) {
+    return message.activityStatus === 'interrupted' ? 'interrupted' : message.text || message.activityStatus === 'completed' ? 'completed' : 'active';
+  }
+  function updateProcessLabel(message: Message) {
+    if (!message.processSummary) return;
+    const state = processState(message), t = text();
+    const label = state === 'active' ? t.thinking : state === 'interrupted' ? t.interrupted : t.completed;
+    if (message.processSummary.textContent !== label) message.processSummary.textContent = label;
+  }
+  function messageBodies(message: Message) {
+    return message.processBody && message.activity ? [message.body, message.processBody] : [message.body];
+  }
   function renderMessage(message: Message) {
-    if (quoteCandidate?.body === message.body) clearQuoteCandidate();
-    message.dispose?.();
-    if (message.role === 'user') {message.body.textContent = message.text;requestAnimationFrame(()=>updateUserOverflow(message));}
-    else message.dispose = renderAssistantMessage(message.body, message.text, { renderMath, isCurrent: () => !destroyed, onLayout: withViewport });
+    const onLayout = (mutate: () => void) => withViewport(mutate, message.element);
+    if (message.renderedText !== message.text) {
+      if (quoteCandidate?.body === message.body) clearQuoteCandidate();
+      message.dispose?.();
+      if (message.role === 'user') { message.body.textContent = message.text; requestAnimationFrame(() => updateUserOverflow(message)); }
+      else message.dispose = renderAssistantMessage(message.body, message.text, { renderMath, isCurrent: () => !destroyed, onLayout, onCodeBlock: mountCodeCopy });
+      if (message.copy) message.copy.disabled = !message.text;
+      message.renderedText = message.text;
+    }
+    if (!message.process || !message.processBody) return;
+    const activity = message.activity || '', state = processState(message);
+    if (message.renderedActivity !== activity) {
+      if (quoteCandidate?.body === message.processBody) clearQuoteCandidate();
+      message.disposeActivity?.();
+      message.disposeActivity = renderAssistantMessage(message.processBody, activity, { renderMath, isCurrent: () => !destroyed, onLayout, onCodeBlock: mountCodeCopy });
+      message.renderedActivity = activity;
+    }
+    message.process.hidden = !activity;
+    message.body.hidden = !message.text;
+    // Collapse once when the final answer arrives. Subsequent tokens and history
+    // polling preserve a disclosure the reader has deliberately reopened.
+    if (message.renderedActivityState !== state) {
+      if (state !== 'active' && message.processBody.contains(document.activeElement)) message.processSummary?.focus({ preventScroll: true });
+      message.process.open = state === 'active';
+      message.renderedActivityState = state;
+    }
+    message.process.dataset.state = state;
+    updateProcessLabel(message);
   }
   function cancelSourceNavigation() {
     // A replaced chat invalidates lookup effects, but the native file navigator
@@ -648,10 +812,12 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   async function highlightAnswerSource(message: Message, value: CodexAnswerQuote, request: number) {
     const needle = comparableQuote(value.text);
     const firstLine = comparableQuote(value.text.split(/\r?\n/).find(line => line.trim()) ?? '');
+    const sourceBody = messageBodies(message).find(body => needle && comparableQuote(renderedText(body)).includes(needle)) ?? message.body;
+    if (sourceBody === message.processBody && message.process) message.process.open = true;
     const sourceBlock = () => {
-      const blocks = [...message.body.querySelectorAll<HTMLElement>('p,li,pre,blockquote,h3,h4,h5,h6,.opt-codex-math-display')];
+      const blocks = [...sourceBody.querySelectorAll<HTMLElement>('p,li,pre,blockquote,h3,h4,h5,h6,.opt-codex-math-display')];
       return blocks.find(block => needle && comparableQuote(renderedText(block)).includes(needle))
-        ?? blocks.find(block => firstLine && comparableQuote(renderedText(block)).includes(firstLine)) ?? message.body;
+        ?? blocks.find(block => firstLine && comparableQuote(renderedText(block)).includes(firstLine)) ?? sourceBody;
     };
     let target = sourceBlock();
     pauseFollowing(); sourceScrolling = true; sourcePausedFollowing = true;
@@ -685,7 +851,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     highlightedSource = target; target.classList.add('opt-codex-source-highlight');
     // A focus target supports keyboard navigation without changing Selection or
     // stealing the user's quoted/draft text, and must not scroll the page again.
-    message.body.tabIndex = -1; message.body.focus({ preventScroll: true });
+    sourceBody.tabIndex = -1; sourceBody.focus({ preventScroll: true });
     sourceHighlightTimer = setTimeout(() => { target.classList.remove('opt-codex-source-highlight'); if (highlightedSource === target) highlightedSource = undefined; }, 1800);
   }
   async function revealQuotedSource(value: CodexSelection | CodexAnswerQuote, localOrigin?: Message) {
@@ -730,7 +896,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     if (!target && historyPaging.hasOlder) { sourceState = 'sourceMore'; updateLabels(); return; }
     if (!target) {
       const needle = comparableQuote(value.text);
-      const matches = needle ? messages.filter(message => message.role === 'assistant' && comparableQuote(renderedText(message.body)).includes(needle)) : [];
+      const matches = needle ? messages.filter(message => message.role === 'assistant' && messageBodies(message).some(body => comparableQuote(renderedText(body)).includes(needle))) : [];
       if (matches.length !== 1) { sourceState = matches.length ? 'sourceAmbiguous' : 'sourceMissing'; updateLabels(); return; }
       target = matches[0];
     }
@@ -751,14 +917,21 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const { role, selection } = value;
     const element = node('article', 'opt-codex-message'); element.dataset.role = role;
     const roleRow = node('div', 'opt-codex-message-role'), roleName = node('span', 'opt-codex-role-name', role === 'user' ? text().user : assistantName());
-    const activity = node('span', 'opt-codex-activity'); activity.hidden = true; activity.setAttribute('role', 'status'); activity.setAttribute('aria-live', 'polite'); roleRow.append(roleName, activity);
+    const activityIndicator = node('span', 'opt-codex-activity'); activityIndicator.hidden = true; activityIndicator.setAttribute('role', 'status'); activityIndicator.setAttribute('aria-live', 'polite'); roleRow.append(roleName, activityIndicator);
     const copy = role === 'assistant' ? iconButton('copy') : undefined;
     if (copy) { copy.classList.add('opt-codex-message-copy'); bindTooltip(copy); roleRow.append(copy); }
     const body = node('div', 'opt-codex-message-body'); const quote = role === 'user' && selection ? quoteCard(selection) : undefined;
     const answerCard = role === 'user' && value.answerQuote ? quoteCard(value.answerQuote) : undefined;
-    element.append(roleRow); if (quote) element.append(quote); if (answerCard) element.append(answerCard); element.append(body);
+    const process = role === 'assistant' ? node('details', 'opt-codex-process') : undefined;
+    const processSummary = process ? node('summary', 'opt-codex-process-summary') : undefined;
+    const processBody = process ? node('div', 'opt-codex-process-body') : undefined;
+    if (process && processSummary && processBody) {
+      process.append(processSummary, processBody);
+      processSummary.addEventListener('click', () => pauseFollowing());
+    }
+    element.append(roleRow); if (process) element.append(process); if (quote) element.append(quote); if (answerCard) element.append(answerCard); element.append(body);
     const expand=role==='user'?node('button','opt-codex-user-expand'):undefined;
-    const message: Message = { ...value, element, body, roleName, activity, quote, answerCard, copy, expand, userExpanded:false };
+    const message: Message = { ...value, element, body, roleName, activityIndicator, process, processSummary, processBody, quote, answerCard, copy, expand, userExpanded:false };
     if(expand){
       body.id='opt-codex-user-'+crypto.randomUUID();body.dataset.expanded='false';expand.type='button';expand.hidden=true;expand.textContent=text().showMore;expand.setAttribute('aria-expanded','false');expand.setAttribute('aria-controls',body.id);element.append(expand);
       expand.onclick=()=>{pauseFollowing();withViewport(()=>{message.userExpanded=!message.userExpanded;body.dataset.expanded=String(message.userExpanded);updateLabels();});};userSizeObserver?.observe(body);
@@ -773,12 +946,20 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   function flushStream() {
     clearTimeout(streamTimer); streamTimer = undefined;
     const message = messages.at(-1); if (!message || message.role !== 'assistant' || destroyed) return;
-    withViewport(() => renderMessage(message));
+    withViewport(() => renderMessage(message), message.element);
   }
   function setAssistantText(value: string) {
     if (!alive()) return; const message = messages.at(-1);
     if (!message || message.role !== 'assistant') { appendMessage('assistant', value); return; }
     if (message.text === value) return; message.text = value;
+    if (!busy) flushStream(); else if (!streamTimer) streamTimer = setTimeout(flushStream, 100);
+  }
+  function setAssistantResponse(value: Pick<CodexMessage, 'text' | 'activity' | 'activityStatus'>) {
+    if (!alive()) return;
+    if (messages.at(-1)?.role !== 'assistant') appendMessage('assistant', '');
+    const message = messages.at(-1)!;
+    if (message.text === value.text && message.activity === value.activity && message.activityStatus === value.activityStatus) return;
+    message.text = value.text; message.activity = value.activity; message.activityStatus = value.activityStatus;
     if (!busy) flushStream(); else if (!streamTimer) streamTimer = setTimeout(flushStream, 100);
   }
   function setMessages(values: CodexPanelMessage[]) {
@@ -787,7 +968,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     clearQuoteCandidate(); dismissedQuoteRange = undefined;
     clearTimeout(streamTimer); streamTimer = undefined;
     withViewport(() => {
-      for (const message of messages) {message.dispose?.();userSizeObserver?.unobserve(message.body);} messages.length = 0; transcript.replaceChildren(earlier, empty); empty.hidden = values.length > 0;
+      for (const message of messages) {message.dispose?.();message.disposeActivity?.();userSizeObserver?.unobserve(message.body);} messages.length = 0; transcript.replaceChildren(earlier, empty); empty.hidden = values.length > 0;
       for (const value of values) if (['user', 'assistant'].includes(value.role) && typeof value.text === 'string') { const message = createMessage(value); messages.push(message); transcript.append(message.element); }
     });
     updateLabels();
@@ -821,11 +1002,11 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
             if (message.answerCard) { message.answerCard.open = expanded; message.body.before(message.answerCard); }
           }
           message.answerQuote = value.answerQuote;
-          if (message.text !== value.text) { message.text = value.text; renderMessage(message); }
+          if (message.text !== value.text || message.activity !== value.activity || message.activityStatus !== value.activityStatus) { message.text = value.text; message.activity = value.activity; message.activityStatus = value.activityStatus; renderMessage(message); }
         } else message = createMessage(value);
         next.push(message);
       }
-      for (const message of unused) { if (quoteCandidate?.body === message.body) clearQuoteCandidate(); message.dispose?.(); userSizeObserver?.unobserve(message.body);message.element.remove(); }
+      for (const message of unused) { if (quoteCandidate && messageBodies(message).includes(quoteCandidate.body)) clearQuoteCandidate(); message.dispose?.(); message.disposeActivity?.(); userSizeObserver?.unobserve(message.body);message.element.remove(); }
       // Keep already positioned nodes in place: polling must not reset focus,
       // the user's browser selection, expanded quotes or hydrated formulas.
       let after: Element = empty;
@@ -847,24 +1028,30 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const t=text(); queueView.hidden=!queued.length; queueTitle.textContent=`${queuePaused?t.queuePaused:t.queued} · ${queued.length}`;
     queueResume.textContent=t.resumeQueue; queueResume.hidden=!queuePaused; queueResume.disabled=busy || followupSubmitting || queued.some(item=>item.state==='failed');
     const canPromote=!!options.onSteerQueued && steeringAvailable() && !followupSubmitting && !historySwitching && !loadingOlder && !historyPaging.loading;
-    const key=JSON.stringify([queued.map(item=>({id:item.id,question:item.prompt.question,state:item.state,error:item.error,selection:item.prompt.selection?.path,files:item.prompt.sourceFileCount ?? item.prompt.files.length})),getLocale(),canPromote,followupSubmitting,options.getSettings().providerId]);
+    const currentMode = codexAccessMode(options.getSettings());
+    const key=JSON.stringify([queued.map(item=>({id:item.id,question:item.prompt.question,state:item.state,error:item.error,selection:item.prompt.selection?.path,files:item.prompt.sourceFileCount ?? item.prompt.files.length,access:codexAccessMode(item.prompt.settings)})),getLocale(),canPromote,followupSubmitting,options.getSettings().providerId,currentMode]);
     if(queueList.dataset.renderKey===key)return; queueList.dataset.renderKey=key;queueList.replaceChildren();
     for(const item of queued){
       const row=node('li','opt-codex-queued-item'); row.dataset.queueId=item.id;
       const preview=node('div','opt-codex-queued-preview',item.prompt.question); preview.title=item.prompt.question;
       const fileCount=item.prompt.sourceFileCount ?? item.prompt.files.length;
-      const meta=node('span','opt-codex-queued-context',`${t.queuedSource}${item.prompt.selection?.path?' · '+item.prompt.selection.path:''}${fileCount?' · '+fileCount+' files':''}`);
+      const capturedMode = codexAccessMode(item.prompt.settings);
+      const modeLabel = !item.prompt.providerId && (capturedMode !== 'project' || capturedMode !== currentMode) ? ' · ' + codexAccessLabel(getLocale(),capturedMode) : '';
+      const meta=node('span','opt-codex-queued-context',`${t.queuedSource}${modeLabel}${item.prompt.selection?.path?' · '+item.prompt.selection.path:''}${fileCount?' · '+fileCount+' files':''}`);
       const controls=node('div','opt-codex-queued-controls'),edit=node('button','opt-codex-queue-action'),remove=iconButton('close');edit.type='button';edit.textContent=t.editQueued;setLabel(remove,t.removeQueued);bindTooltip(remove);
       edit.disabled=remove.disabled=item.state==='sending' || followupSubmitting;
-      edit.onclick=()=>{
+      edit.onclick=event=>{
+        if(!userAction(event))return;
+        beginStatusAction();
         if(input.value.trim()){statusMessage=t.queueEditingBlocked;updateLabels();input.focus();return;}
         const prompt=options.onRemoveQueued?.(item.id);if(!prompt)return;
-        input.value=prompt.question;selected=prompt.selection;answerQuote=prompt.answerQuote;updateLabels();input.focus({preventScroll:true});
+        input.value=trustedDraft=prompt.question;selected=prompt.selection;answerQuote=prompt.answerQuote;updateLabels();input.focus({preventScroll:true});
       };
-      remove.onclick=()=>{options.onRemoveQueued?.(item.id);};
+      remove.onclick=event=>{if(userAction(event))options.onRemoveQueued?.(item.id);};
       if(options.onSteerQueued && !options.getSettings().providerId){
         const promote=node('button','opt-codex-queue-action opt-codex-queue-steer',t.steer);promote.type='button';setLabel(promote,t.steer);bindTooltip(promote);
-        promote.disabled=!canPromote || item.state!=='queued';promote.onclick=()=>void promoteQueued(item.id);controls.append(promote);
+        promote.disabled=!canPromote || item.state!=='queued' || currentMode!==capturedMode;
+        promote.onclick=event=>{if(userAction(event) && !promote.disabled)void promoteQueued(item.id);};controls.append(promote);
       }
       controls.append(edit,remove);row.append(preview,meta);
       if(item.state==='failed'){const error=node('p','opt-codex-queued-error',`${item.error || ''} ${t.queuedFailed}`);row.append(error);}
@@ -873,7 +1060,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   }
   async function promoteQueued(id:string) {
     if(!alive() || !options.onSteerQueued || !steeringAvailable() || followupSubmitting || historySwitching || loadingOlder || historyPaging.loading || queued.find(item=>item.id===id)?.state!=='queued')return;
-    followupSubmitting=true;updateLabels();
+    beginStatusAction();followupSubmitting=true;updateLabels();
     try{await options.onSteerQueued(id);}
     catch(error){if(alive())statusMessage=error instanceof Error?error.message:text().failed;}
     finally{followupSubmitting=false;if(alive())updateLabels();}
@@ -881,21 +1068,22 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   async function submitFollowup(mode:'queue'|'steer') {
     const action=mode==='steer'?options.onSteer:options.onQueue;
     if(submissionBlocked() || !action || mode==='steer' && !steeringAvailable())return;
+    beginStatusAction();
     const original=input.value,selection=selected,quote=answerQuote;followupSubmitting=true;updateLabels();
     try{
       await action(original.trim(),selection?{...selection}:undefined,quote?{...quote}:undefined);
       if(!alive())return;
-      if(input.value===original)input.value='';if(selected===selection)selected=undefined;if(answerQuote===quote)answerQuote=undefined;clearQuoteCandidate();
+      if(input.value===original)input.value=trustedDraft='';if(selected===selection)selected=undefined;if(answerQuote===quote)answerQuote=undefined;clearQuoteCandidate();
     }catch(error){if(alive())statusMessage=error instanceof Error?error.message:text().failed;}
     finally{followupSubmitting=false;if(alive())updateLabels();}
   }
   async function submit() {
     if (submissionBlocked() || busy || remoteState !== 'idle' || sending) return;
-    interruptSourceScroll();
+    interruptSourceScroll(); beginStatusAction();
     const question = input.value.trim(), snapshot = selected ? { ...selected } : undefined, originalInput = input.value, answerSnapshot = answerQuote ? { ...answerQuote } : undefined;
-    input.value = ''; selected = undefined; answerQuote = undefined; clearQuoteCandidate(); followLatest = true; sending = true; updateLabels();
+    input.value = trustedDraft = ''; selected = undefined; answerQuote = undefined; clearQuoteCandidate(); followLatest = true; sending = true; updateLabels();
     try { if (answerSnapshot) await options.onSend(question, snapshot, answerSnapshot); else await options.onSend(question, snapshot); }
-    catch (error) { statusMessage = error instanceof Error ? error.message : text().failed; if (!input.value) input.value = originalInput; selected ??= snapshot; answerQuote ??= answerSnapshot; }
+    catch (error) { statusMessage = error instanceof Error ? error.message : text().failed; if (!input.value) input.value = trustedDraft = originalInput; selected ??= snapshot; answerQuote ??= answerSnapshot; }
     finally { sending = false; if (!destroyed) updateLabels(); }
   }
   button.onclick = () => isOpen ? close() : open(); closeButton.onclick = close; settings.onclick = () => options.onOpenSettings?.();
@@ -908,6 +1096,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   historyButton.onclick = showConversations; backButton.onclick = () => { if (!historySwitching) showConversation(); };
   positionButton.onclick = async () => {
     if (moving || !options.onPositionChange || !alive()) return;
+    beginStatusAction();
     const previous = position, next = previous === 'left' ? 'right' : 'left'; moving = true; setPosition(next);
     try { await options.onPositionChange(next); }
     catch (reason) { if (alive()) { setPosition(previous); statusMessage = reason instanceof Error ? reason.message : text().positionFailed; } }
@@ -920,20 +1109,38 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     catch (reason) { if (alive()) historyPaging.error = reason instanceof Error ? reason.message : text().earlierFailed; }
     finally { loadingOlder = false; if (alive()) withViewport(updateLabels); }
   };
-  removeSelection.onclick = () => { selected = undefined; updateLabels(); input.focus(); };
+  removeSelection.onclick = () => { clearSelection(); input.focus({ preventScroll:true }); };
   removeAnswer.onclick = () => { answerQuote = undefined; draftAnswerOrigin = undefined; updateLabels(); input.focus(); };
   revealSelection.onclick = () => { if (selected) void revealQuotedSource(selected); };
   revealAnswer.onclick = () => { if (answerQuote) void revealQuotedSource(answerQuote, answerQuote === draftOriginQuote ? draftAnswerOrigin : undefined); };
   answerLabel.onclick = () => withViewport(() => { answerQuoteExpanded = !answerQuoteExpanded; updateLabels(); });
-  selectionLabel.onclick = () => withViewport(() => { selectionExpanded = !selectionExpanded; updateLabels(); });
+  selectionLabel.onclick = () => withViewport(() => { selectionExpanded = !selectionExpanded; renderSelectionCard(); });
   newChat.onclick = async () => {
-    if (busy || sending || historySwitching || loadingOlder || historyPaging.loading || !alive()) return; newChat.disabled = true;
-    try { await options.onNewChat(); answerQuote = undefined; clearQuoteCandidate(); showConversation(); followLatest = true; scrollToLatest(); }
+    if (busy || sending || historySwitching || loadingOlder || historyPaging.loading || !alive()) return; newChat.disabled = true; beginStatusAction();
+    try {
+      await options.onNewChat();
+      if (!alive()) return;
+      answerQuote = undefined; clearQuoteCandidate(); showConversation(); followLatest = true; scrollToLatest();
+      conversationTitle.startNew(isOpen && options.getSettings().askForTitle ? input : undefined);
+    }
     catch (error) { statusMessage = error instanceof Error ? error.message : text().newFailed; }
     finally { if (!destroyed) updateLabels(); }
   };
-  const submitCurrent=()=>{const mode=submissionMode();return mode==='send'?submit():submitFollowup(mode);};
-  compose.onsubmit = event => { event.preventDefault(); void submitCurrent(); };
+  // requestSubmit() can manufacture a browser-generated submit event without
+  // any user gesture. Check the originating click or Enter key directly.
+  function submitCurrent(event: Event) {
+    event.preventDefault();
+    if (!userAction(event)) return;
+    if (installed && input.value !== trustedDraft) {
+      input.value = trustedDraft;
+      statusMessage = getLocale() === 'zh' ? '输入内容有变动，请检查草稿后重新发送。' : 'The input changed. Review the draft before sending again.';
+      updateLabels();input.focus();return;
+    }
+    const mode=submissionMode();
+    if (mode === 'send') void submit(); else void submitFollowup(mode);
+  }
+  compose.onsubmit = event => event.preventDefault();
+  send.onclick = submitCurrent;
   stop.onclick=()=>options.onCancel();
   connection.onclick = async () => {
     if (!alive() || connection.getAttribute('aria-disabled') === 'true' || !options.onReconnect) return;
@@ -944,8 +1151,9 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       if (alive() && options.getSettings().providerId === providerId) connectionState = { state: 'offline', detail: error instanceof Error ? error.message : String(error) };
     } finally { reconnectPending = false; if (alive()) updateConnection(); }
   };
-  queueResume.onclick=()=>options.onResumeQueue?.();input.oninput=()=>updateLabels();
-  input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); compose.requestSubmit(); } };
+  queueResume.onclick=event=>{if(userAction(event))options.onResumeQueue?.();};
+  input.oninput=event=>{if(userAction(event))trustedDraft=input.value;updateLabels();};
+  input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) submitCurrent(event); };
   resize.onpointerdown = beginResize;
   resize.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); applyWidth(width + (event.key === 'ArrowRight' ? 20 : -20) * (position === 'right' ? -1 : 1)); } };
   const observer = new MutationObserver(queueMount), themeObserver = new MutationObserver(updateTheme); let stopLocale = () => {};
@@ -953,8 +1161,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   function destroy() {
     if (destroyed) return; destroyed = true; cancelSourceNavigation(); close(); clearTimeout(streamTimer);
     selectionFeedback.destroy();copyToast.destroy();userSizeObserver?.disconnect();
-    for (const timer of copyTimers) clearTimeout(timer); copyTimers.clear();
-    for (const message of messages) message.dispose?.(); conversations?.destroy(); observer.disconnect(); themeObserver.disconnect(); stopLocale();
+    for (const timer of copyTimers.values()) clearTimeout(timer); copyTimers.clear();
+    for (const message of messages) { message.dispose?.(); message.disposeActivity?.(); } conversations?.destroy(); conversationTitle.destroy(); observer.disconnect(); themeObserver.disconnect(); stopLocale();
     document.removeEventListener('selectionchange', scheduleQuoteCandidate);
     context.signal.removeEventListener('abort', destroy); document.removeEventListener('click', nativeNavigation, true); window.removeEventListener('resize', hideTooltip); window.removeEventListener('resize', cancelFormulaClick);
     button.remove(); panel.remove(); style.remove(); tooltip.remove(); formulaCache.clear();
@@ -964,29 +1172,40 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     // React/navigation may replace the body itself; watching the old body
     // cannot discover the new rail or restore this panel after that happens.
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    stopLocale = observeLocale(() => { updateLabels(); conversations?.update(); }); updateLabels(); mount();
+    stopLocale = observeLocale(() => {
+      panel.querySelectorAll<HTMLButtonElement>('.opt-codex-code-copy').forEach(control => labelCopyButton(control));
+      updateLabels(); conversations?.update();
+    }); updateLabels(); mount();
   } else destroy();
   return {
-    setSelection(value?: CodexSelection) {
-      if (!alive()) return;
-      if (value?.text) { if (selected?.path !== value.path || selected?.text !== value.text) selectionExpanded = false; selected = { ...value }; withViewport(updateLabels); }
+    setSelection, clearSelection,
+    setConversation(id?: string, title?: string, started = false) {
+      if (alive()) conversationTitle.setConversation(id, title, started);
     },
-    clearSelection() { if (!alive()) return; selected = undefined; withViewport(updateLabels); },
     clearAnswerQuote() { if (!alive()) return; answerQuote = undefined; clearQuoteCandidate(); withViewport(updateLabels); },
-    setStatus(value: string) { if (!alive()) return; statusMessage = value; withViewport(updateLabels); },
+    setStatus(value: string, onlyIfCurrent?: string) { if (!alive() || onlyIfCurrent !== undefined && statusMessage !== onlyIfCurrent) return; statusMessage = value; withViewport(updateLabels); },
     setCacheNotice(value: 'stale' | 'error' | 'saved' | null) { if (!alive() || value === cacheNoticeKind) return; cacheNoticeKind = value; cacheNoticeDismissed = false; withViewport(updateLabels); },
     setConnection(value: CodexConnectionState) {
       if (!alive()) return;
       connectionProviderId = options.getSettings().providerId; connectionState = { ...value }; updateConnection();
     },
-    setBusy(value: boolean, kind: 'generation' | 'history' = 'generation') { if (!alive()) return; busy = value; busyKind = kind; withViewport(updateLabels); if (!busy) flushStream(); },
+    setBusy(value: boolean, kind: 'generation' | 'history' = 'generation') { if (!alive()) return; if(value && !busy)beginStatusAction(); busy = value; busyKind = kind; withViewport(updateLabels); if (!busy) flushStream(); },
     setQueue(items:readonly QueuedPrompt[],paused=false){if(!alive())return;queued=structuredClone(items);queuePaused=paused;withViewport(updateLabels);},
     setSteering(value:boolean){if(!alive())return;canSteer=value;updateLabels();},
-    setRemoteState(value: 'idle' | 'active' | 'unknown', syncPending = false) { if (!alive()) return; remoteState = value; remoteSyncPending=value==='unknown' && syncPending; withViewport(updateLabels); },
-    setHistoryPaging(value: { hasOlder: boolean; loading?: boolean; error?: string }) { if (!alive()) return; withViewport(() => { historyPaging = { ...value }; updateLabels(); }); },
+    setRemoteState(value: 'idle' | 'active' | 'unknown', syncPending = false) {
+      const pending = value === 'unknown' && syncPending;
+      if (!alive() || (remoteState === value && remoteSyncPending === pending)) return;
+      remoteState = value; remoteSyncPending = pending;
+      withViewport(updateLabels);
+    },
+    setHistoryPaging(value: { hasOlder: boolean; loading?: boolean; error?: string }) {
+      if (!alive() || (historyPaging.hasOlder === value.hasOlder &&
+          !!historyPaging.loading === !!value.loading && historyPaging.error === value.error)) return;
+      withViewport(() => { historyPaging = { ...value }; updateLabels(); });
+    },
     insertSteeringMessage(value:CodexPanelMessage,beforeActive=true){
       if(!alive())return;withViewport(()=>{const message=createMessage(value),last=messages.at(-1);if(beforeActive && last?.role==='assistant'){messages.splice(messages.length-1,0,message);last.element.before(message.element);}else{messages.push(message);transcript.append(message.element);}updateLabels();});
     },
-    appendMessage, setAssistantText, setMessages, syncMessages, prependMessages, setPosition, open, close, isOpen: () => isOpen, update, destroy,
+    appendMessage, setAssistantText, setAssistantResponse, setMessages, syncMessages, prependMessages, setPosition, open, close, isOpen: () => isOpen, update, destroy,
   };
 }

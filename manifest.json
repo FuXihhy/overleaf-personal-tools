@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Overleaf Personal Tools",
-  "version": "0.12.18",
+  "version": "0.12.30",
   "description": "项目宏包与自定义命令补全、公式预览、选区与项目上下文 Codex 问答。设置集成在 Overleaf 原生设置窗口中。",
   "minimum_chrome_version": "145",
   "permissions": [

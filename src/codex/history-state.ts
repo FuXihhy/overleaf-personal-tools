@@ -12,7 +12,7 @@ export function mergeConversationHistory(currentId: string | undefined, messages
       const start=messages.findIndex(message=>message.messageId===tail[0].messageId);
       if(start>=0)return {id,messages:[...messages.slice(0,start),...tail],cursor:start>0?cursor:page.nextCursor};
     }
-    const key=(message:CodexMessage)=>JSON.stringify({role:message.role,text:message.text,...(message.selection?{selection:message.selection}:{}),...(message.answerQuote?{answerQuote:message.answerQuote}:{})});
+    const key=(message:CodexMessage)=>JSON.stringify({role:message.role,text:message.text,...(message.selection?{selection:message.selection}:{}),...(message.answerQuote?{answerQuote:message.answerQuote}:{}),...(message.activity!==undefined?{activity:message.activity}:{}),...(message.activityStatus!==undefined?{activityStatus:message.activityStatus}:{})});
     const keys=messages.map(key), next=tail.map(key);
     for(let overlap=Math.min(keys.length,next.length);overlap>0;overlap--){
       if(next.slice(0,overlap).every((key,index)=>key===keys[keys.length-overlap+index])){

@@ -44,6 +44,8 @@ Before updating, save any unsent drafts and wait for the current response to fin
 
 ## Data and limitations
 
+Codex defaults to **Project only**. **Research** allows live web searches and may share queries with search providers. **Full Codex** uses local Codex tools and permissions, which may allow commands, file changes, or external services. Use it only for trusted projects. The extension cannot grant approvals on your behalf.
+
 Completion and MathJax processing run in the browser. Cloud TeX synchronizes the formula, preamble, and required text dependencies to a dedicated Overleaf preview project under your account. The assistant sends your question and selected context to your chosen Codex service or API only when you send a request or continue the queue. A local connection does not mean the model runs offline.
 
 The local helper stores API keys in a file with restricted permissions, rather than in the Overleaf page or Chrome storage. This file is not a system credential vault. API chats and Codex chats are separate; API history does not appear in Codex Desktop. Source caches, chats, API configuration, and cloud preview projects have separate retention rules. Uninstalling does not erase all data. See [Data and permissions](docs/privacy.md).

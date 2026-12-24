@@ -32,11 +32,13 @@ def patches(values, base=1, revision=2, **extra):
 
 
 class DesktopStateTests(unittest.TestCase):
-    def test_snapshot_exposes_only_target_final_answer_and_turn_metadata(self):
+    def test_snapshot_separates_target_commentary_and_final_without_hidden_reasoning(self):
         state = DesktopThreadState(THREAD)
         self.assertTrue(state.apply(snapshot([turn('other', 'Other answer'), turn()])))
         self.assertEqual(state.turn(TURN), {'id': TURN, 'status': 'inProgress', 'clientUserMessageId': 'client-123',
-                                          'text': 'Answer', 'items': [{'id': 'answer', 'type': 'agentMessage', 'text': 'Answer'}]})
+                                          'text': 'Answer', 'activity': 'Tool planning', 'activityStatus': 'completed',
+                                          'items': [{'id': 'commentary', 'type': 'agentMessage', 'phase': 'commentary', 'text': 'Tool planning'},
+                                                    {'id': 'answer', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Answer'}]})
         self.assertIsNone(state.turn('missing'))
         metadata = state.recent_turns()
         self.assertEqual(metadata[-1], {'id': TURN, 'status': 'inProgress', 'clientUserMessageId': 'client-123'})

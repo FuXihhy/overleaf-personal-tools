@@ -4,6 +4,7 @@ This is a deliberately small adapter for the installed Desktop's private IPC
 protocol, not a general IPC bridge. It never starts Desktop, takes ownership,
 changes configuration, grants permissions, or retries a submitted turn.
 """
+from contextlib import ExitStack
 import ctypes
 import json
 import os
@@ -19,6 +20,8 @@ import uuid
 
 if os.name == 'nt':
     from windows_desktop import NamedPipeSocket, PIPE_PATH
+elif os.name == 'posix':
+    import fcntl
 
 
 UUID_RE = re.compile(r'^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$')
@@ -39,8 +42,59 @@ class DesktopIPCError(Exception):
         self.outcome_unknown = outcome_unknown
 
 
+class DesktopUnavailable(DesktopIPCError):
+    """No Unix listener was reachable before sending any protocol data."""
+
+
 def _uuid(value):
     return isinstance(value, str) and UUID_RE.fullmatch(value) is not None
+
+
+def writer_is_busy(conversation_id):
+    """Observe an exclusive Codex writer without creating or altering a lock.
+
+    The result is advisory only: False does not reserve a writer or prove that
+    a future resume will succeed. Unknown layouts and unsafe paths return None.
+    """
+    if (not _uuid(conversation_id) or os.name != 'posix'
+            or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
+            or os.open not in os.supports_dir_fd):
+        return None
+    home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
+    if not home.is_absolute() or '..' in home.parts:
+        return None
+    uid = os.getuid()
+    name = conversation_id.lower() + '.lock'
+    try:
+        with ExitStack() as handles:
+            # Anchor each lookup to the descriptor just inspected. Do not
+            # traverse symlinks, including a redirected CODEX_HOME.
+            directory = None
+            for i, part in enumerate((*home.parts, 'thread-writer-locks')):
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                handles.callback(os.close, directory)
+                if i >= len(home.parts) - 1:
+                    parent = os.fstat(directory)
+                    if parent.st_uid != uid or parent.st_mode & 0o022:
+                        return None
+            try:
+                entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != uid
+                    or entry.st_nlink != 1 or entry.st_mode & 0o022):
+                return None
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            handles.callback(os.close, fd)
+            if not os.path.samestat(entry, os.fstat(fd)):
+                return None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False  # Closing fd immediately releases the shared probe.
+    except (OSError, NotImplementedError, ValueError):
+        return None
 
 
 def _check_socket(path):
@@ -49,13 +103,16 @@ def _check_socket(path):
         raise DesktopIPCError('Desktop coordination is unavailable on this platform.')
     try:
         parent = path.parent.lstat()
+        owner = os.getuid()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner
+                or stat.S_IMODE(parent.st_mode) != 0o700):
+            raise DesktopIPCError('Desktop coordination endpoint is not private to this user.')
         endpoint = path.lstat()
+    except FileNotFoundError as error:
+        raise DesktopUnavailable('The Desktop coordination socket is missing.') from error
     except OSError as error:
         raise DesktopIPCError('Desktop coordination is not available.') from error
-    owner = os.getuid()
-    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner
-            or stat.S_IMODE(parent.st_mode) != 0o700
-            or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != owner
+    if (not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != owner
             or stat.S_IMODE(endpoint.st_mode) != 0o600):
         raise DesktopIPCError('Desktop coordination endpoint is not private to this user.')
 
@@ -105,7 +162,10 @@ class DesktopIPC:
                 _check_socket(self.path)
                 self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 self._socket.settimeout(timeout)
-                self._socket.connect(str(self.path))
+                try:
+                    self._socket.connect(str(self.path))
+                except (FileNotFoundError, ConnectionRefusedError) as error:
+                    raise DesktopUnavailable('No Desktop service is listening on the coordination socket.') from error
                 _check_peer(self._socket)
                 self._socket.settimeout(None)
             self._reader = threading.Thread(target=self._read_loop, name='overleaf-desktop-ipc', daemon=True)
@@ -120,7 +180,7 @@ class DesktopIPC:
                 raise
             raise DesktopIPCError('Could not connect to Desktop coordination.') from error
 
-    def discover_owner(self, conversation_id):
+    def discover_owner(self, conversation_id, *, budget=None):
         if not _uuid(conversation_id):
             raise DesktopIPCError('Invalid registered conversation identity.')
         if self.conversation_id and conversation_id != self.conversation_id:
@@ -128,7 +188,8 @@ class DesktopIPC:
         self.conversation_id = conversation_id
         try:
             response = self._request('thread-owner-discovery',
-                                     {'hostId': 'local', 'conversationId': conversation_id}, full=True)
+                                     {'hostId': 'local', 'conversationId': conversation_id},
+                                     full=True, budget=budget)
         except DesktopIPCError as error:
             if str(error) in ('no-client-found', 'client-disconnected'):
                 return None
@@ -222,7 +283,7 @@ class DesktopIPC:
                      'params': {'hostId': 'local', 'conversationId': self.conversation_id,
                                 'following': following}})
 
-    def _request(self, method, params, *, target=None, timeout=None, mutation=False, full=False):
+    def _request(self, method, params, *, target=None, timeout=None, mutation=False, full=False, budget=None):
         if method not in VERSIONS:
             raise DesktopIPCError('Unsupported Desktop coordination operation.')
         timeout = self.timeout if timeout is None else timeout
@@ -243,7 +304,12 @@ class DesktopIPC:
             attempted = True
             self._write(message)
             try:
-                value = response.get(timeout=timeout + 0.5 + (0 if method == 'initialize' else ROUTER_DISCOVERY_TIMEOUT))
+                wait = timeout + 0.5 + (0 if method == 'initialize' else ROUTER_DISCOVERY_TIMEOUT)
+                # A connection check can stop listening early. Normal requests
+                # retain the router's entire discovery and response window.
+                if budget is not None and method == 'thread-owner-discovery':
+                    wait = min(wait, max(0, budget))
+                value = response.get(timeout=wait)
             except queue.Empty as error:
                 raise DesktopIPCError('Desktop coordination timed out.', outcome_unknown=mutation) from error
             if isinstance(value, Exception):

@@ -2,6 +2,8 @@
 export type MathRenderer = (source: string, display: boolean) => Promise<string>;
 export interface MessageRenderOptions {
   renderMath?: MathRenderer;
+  /** Mount controls around a new fenced block once, outside its scroll area. */
+  onCodeBlock?: (pre: HTMLPreElement) => void;
   isCurrent?: () => boolean;
   /** Called synchronously around DOM changes, including later math hydration. */
   onLayout?: (mutate: () => void) => void;
@@ -37,6 +39,7 @@ interface RenderState {
 const renderStates = new WeakMap<HTMLElement, RenderState>();
 const mathSpecs = new WeakMap<Node, MathSpec>();
 const mathJobs = new WeakMap<Node, MathJob>();
+const codeBlocks = new WeakMap<Node, { pre: HTMLPreElement; language: string }>();
 /** Source belongs to the parsed formula, never to its generated SVG glyphs. */
 export function getRenderedMathSource(node: Node): Readonly<MathSpec> | undefined { return mathSpecs.get(node); }
 const sameMath = (left?: MathSpec, right?: MathSpec) => !!left && !!right && left.source === right.source && left.display === right.display;
@@ -50,7 +53,14 @@ function reconcile(parent: Node, desired: Node[]): void {
     if (!existing) { parent.appendChild(next); continue; }
     const previousMath = mathSpecs.get(existing), nextMath = mathSpecs.get(next);
     if (sameMath(previousMath, nextMath)) { mathSpecs.set(existing, nextMath!); continue; }
-    if (previousMath || nextMath || existing.nodeType !== next.nodeType || existing.nodeName !== next.nodeName) {
+    const previousBlock = codeBlocks.get(existing), nextBlock = codeBlocks.get(next);
+    if (previousBlock && nextBlock && previousBlock.language === nextBlock.language) {
+      // Only the code changes while streaming. Keep the scroll position, focus
+      // and copy feedback on the controls mounted around the original pre.
+      reconcile(previousBlock.pre, [...nextBlock.pre.childNodes]);
+      continue;
+    }
+    if (previousMath || nextMath || previousBlock || nextBlock || existing.nodeType !== next.nodeType || existing.nodeName !== next.nodeName) {
       parent.replaceChild(next, existing); continue;
     }
     if (next.nodeType === Node.TEXT_NODE) {
@@ -131,7 +141,7 @@ class MathBoundary {
   }
 }
 
-function parseMessage(document: Document, text: string): DocumentFragment {
+function parseMessage(document: Document, text: string, codeCandidates?: HTMLPreElement[]): DocumentFragment {
   const math = (parent: Node, source: string, display: boolean, original: string) => {
     // Spans also allow display equations inside list items and paragraphs.
     const node = document.createElement('span');
@@ -181,13 +191,21 @@ function parseMessage(document: Document, text: string): DocumentFragment {
     for (let i = 0; i < lines.length;) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
-      const fence = /^\s*(`{3,}|~{3,})([^\s]*)\s*$/.exec(line);
-      if (fence) {
+      const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fence && (fence[1][0] !== '`' || !fence[2].includes('`'))) {
         const code = document.createElement('code'), pre = document.createElement('pre'), body: string[] = []; i++;
-        while (i < lines.length && !new RegExp(`^\\s*${fence[1][0]}{${fence[1].length},}\\s*$`).test(lines[i])) body.push(lines[i++]);
+        const closing = new RegExp(`^\\s*${fence[1][0]}{${fence[1].length},}\\s*$`);
+        while (i < lines.length && !closing.test(lines[i])) body.push(lines[i++]);
         if (i < lines.length) i++;
-        code.textContent = body.join('\n'); if (fence[2]) code.dataset.language = fence[2].slice(0, 40);
-        pre.append(code); parent.appendChild(pre); continue;
+        const language = fence[2].trim().split(/\s+/, 1)[0].slice(0, 40);
+        code.textContent = body.join('\n'); if (language) code.dataset.language = language;
+        pre.append(code);
+        if (codeCandidates && code.textContent) {
+          const block = document.createElement('div'); block.className = 'opt-codex-code-block';
+          block.append(pre); codeBlocks.set(block, { pre, language }); codeCandidates.push(pre);
+          parent.appendChild(block);
+        } else parent.appendChild(pre);
+        continue;
       }
       if (/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/.test(line)) { parent.appendChild(document.createElement('hr')); i++; continue; }
       const heading = /^(#{1,6})\s+(.+)$/.exec(line);
@@ -240,8 +258,13 @@ export function renderAssistantMessage(target: HTMLElement, text: string, option
   }
   state.options = options; state.active = true;
   const revision = ++state.revision, current = state;
-  const fragment = parseMessage(target.ownerDocument, text);
-  withLayout(current, () => reconcile(target, [...fragment.childNodes]));
+  const codeCandidates: HTMLPreElement[] = [];
+  const fragment = parseMessage(target.ownerDocument, text, options.onCodeBlock ? codeCandidates : undefined);
+  withLayout(current, () => {
+    reconcile(target, [...fragment.childNodes]);
+    // Discarded candidates belong to blocks that were already mounted.
+    for (const pre of codeCandidates) if (target.contains(pre)) options.onCodeBlock?.(pre);
+  });
   if (options.renderMath) for (const node of target.querySelectorAll<HTMLElement>('.opt-codex-math')) {
     const spec = mathSpecs.get(node);
     if (!spec || spec.source.length > 12_000 || mathJobs.has(node)) continue;

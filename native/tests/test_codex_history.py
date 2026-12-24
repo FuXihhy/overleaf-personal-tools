@@ -154,6 +154,25 @@ class HistoryHostTests(unittest.TestCase):
         self.native = host.NativeHost(io.BytesIO(), host.SessionStore(Path(self.temp.name).resolve()/'state'), lambda cwd, **kwargs: self.server)
     def tearDown(self): self.native.close(); self.patch.stop(); self.temp.cleanup()
 
+    def test_read_returns_the_requested_threads_latest_title_even_without_messages(self):
+        self.native.history(history(id='empty'))
+        self.assertNotIn('conversationTitle', self.messages.wait('history', 'empty'))
+        self.native.store.write(request(question='Original title'), THREAD)
+        self.native.store.write(request(question='Other tab'), OTHER)
+        original = self.server.request
+        def renamed(method, params, timeout=None):
+            result = original(method, params, timeout)
+            if method == 'thread/read':
+                result['thread']['name'] = 'Desktop 新标题'
+            return result
+        self.server.request = renamed
+        self.native.history(history(id='named', conversationId=THREAD))
+        page = self.messages.wait('history', 'named')
+        self.assertEqual(page['conversationId'], THREAD)
+        self.assertEqual(page['activeConversationId'], OTHER)
+        self.assertEqual(page['messages'], [])
+        self.assertEqual(page['conversationTitle'], 'Desktop 新标题')
+
     def test_history_request_validation(self):
         self.assertEqual(host.validate_request(history('history-select', conversationId=THREAD))['conversationId'], THREAD)
         for bad in (history('history-select'), history(limit=0), history(limit=True), history(conversationId='../bad'),
@@ -196,8 +215,10 @@ class HistoryHostTests(unittest.TestCase):
         event = self.messages.wait('history', 'history-read')
         self.assertEqual([item['text'] for item in event['messages']], [request()['question'], 'The final answer.', 'Desktop follow-up', 'Follow-up answer'])
         self.assertEqual(event['messages'][0]['selection'], request()['selection'])
+        self.assertEqual(event['messages'][1]['activity'], 'Working…')
+        self.assertEqual(event['messages'][1]['activityStatus'], 'completed')
         encoded = json.dumps(event)
-        for private in ('hidden reasoning', 'Some definitions', 'project_files', 'Working…'): self.assertNotIn(private, encoded)
+        for private in ('hidden reasoning', 'Some definitions', 'project_files'): self.assertNotIn(private, encoded)
         self.assertFalse(any(call[0] in ('turn/start', 'thread/resume', 'thread/list') for call in self.server.calls))
         self.assertTrue(all(params['limit'] == 1 for method, params in self.server.calls if method == 'thread/turns/list'))
         self.assertEqual(self.native.store.list(request())['conversations'][0]['title'], 'Overleaf · ' + request()['question'])
@@ -249,7 +270,7 @@ class HistoryHostTests(unittest.TestCase):
 
     def test_disconnect_saves_question_and_partial_answer(self):
         self.server.finish = False
-        self.native.handle(request()); self.messages.wait('delta')
+        self.native.handle(request()); self.messages.wait('response')
         self.server.events.put({'method': 'bridge/disconnected'})
         self.messages.wait('error')
         messages = self.native.store.page(request())['messages']
@@ -259,7 +280,7 @@ class HistoryHostTests(unittest.TestCase):
 
     def test_stop_partial_survives_canonical_refresh_and_helper_restart(self):
         self.server.finish = False
-        self.native.handle(request()); self.messages.wait('delta')
+        self.native.handle(request()); self.messages.wait('response')
         self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel', 'projectId': PROJECT})
         self.messages.wait('done', 'stop')
         done = self.messages.wait('done')
@@ -292,11 +313,12 @@ class HistoryHostTests(unittest.TestCase):
 
     def test_stop_keeps_unfinished_item_after_an_earlier_completed_item(self):
         self.server.finish = False
-        self.native.handle(request()); self.messages.wait('delta')
+        self.native.handle(request()); self.messages.wait('response')
         turn_id = self.server.current_turn
         self.server.events.put({'method': 'item/completed', 'params': {'threadId': THREAD,
             'turnId': turn_id, 'item': {'id': 'answer', 'type': 'agentMessage',
                                       'phase': 'final_answer', 'text': 'First section.'}}})
+        self.server.events.put({'method': 'item/started', 'params': {'threadId': THREAD, 'turnId': turn_id, 'item': {'id': 'second', 'type': 'agentMessage', 'phase': 'final_answer', 'text': ''}}})
         self.server.events.put({'method': 'item/agentMessage/delta', 'params': {
             'threadId': THREAD, 'turnId': turn_id, 'itemId': 'second', 'delta': 'Second partial.'}})
         self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel', 'projectId': PROJECT})
@@ -317,6 +339,8 @@ class HistoryHostTests(unittest.TestCase):
         self.native.handle(request())
         error = self.messages.wait('error')
         self.assertTrue(error.get('notAccepted'))
+        self.assertEqual(error['conversationId'], THREAD)
+        self.assertEqual(self.native.store.read(request()), THREAD)
         self.assertEqual(self.native.store.page(request())['messages'], [])
         self.assertFalse(any(event['type'] == 'started' for event in self.messages.values))
 
@@ -332,6 +356,8 @@ class HistoryHostTests(unittest.TestCase):
         self.native.handle(request())
         error = self.messages.wait('error')
         self.assertNotIn('notAccepted', error)
+        self.assertNotIn('conversationId', error)
+        self.assertEqual(self.native.store.read(request()), THREAD)
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.native.store.page(request())['messages'], [])
 
@@ -339,7 +365,7 @@ class HistoryHostTests(unittest.TestCase):
         self.native.store.write(request(), OTHER)
         self.native.store.write(request(), THREAD)
         self.server.finish = False
-        self.native.handle(request()); self.messages.wait('delta')
+        self.native.handle(request()); self.messages.wait('response')
         self.native.handle(history('history-select', conversationId=OTHER))
         self.messages.wait('error', 'history-select')
         self.assertEqual(self.native.store.read(request()), THREAD)
@@ -351,7 +377,7 @@ class HistoryHostTests(unittest.TestCase):
         other_server = HistoryServer(Path(self.temp.name).resolve())
         other = host.NativeHost(io.BytesIO(), host.SessionStore(self.native.store.root), lambda cwd, **kwargs: other_server)
         try:
-            self.native.handle(request()); self.messages.wait('delta')
+            self.native.handle(request()); self.messages.wait('response')
             other.handle(history(id='other-tab-read', conversationId=THREAD))
             event = self.messages.wait('history', 'other-tab-read')
             self.assertTrue(event['syncPending'])

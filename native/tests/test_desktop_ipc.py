@@ -25,6 +25,84 @@ OWNER = '01a18cbd-8295-7070-8093-1902e8a20549'
 NONCE = '01a18cbd-8295-7070-8093-1902e8a20550'
 
 
+@unittest.skipUnless(os.name == 'posix', 'Unix writer lock and socket checks')
+class DesktopAvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        env = mock.patch.dict(os.environ, {'CODEX_HOME': str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.locks = self.home / 'thread-writer-locks'
+        self.locks.mkdir(mode=0o755)
+        self.path = self.locks / (THREAD + '.lock')
+
+    def test_reports_only_exclusive_contention_and_immediately_releases_probe(self):
+        self.assertIs(ipc.writer_is_busy(THREAD), False)
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(b'unchanged')
+        self.path.chmod(0o600)
+        with self.path.open('rb') as owner:
+            ipc.fcntl.flock(owner, ipc.fcntl.LOCK_EX | ipc.fcntl.LOCK_NB)
+            self.assertIs(ipc.writer_is_busy(THREAD), True)
+            self.assertIs(ipc.writer_is_busy(OTHER), False)
+            self.assertIs(ipc.writer_is_busy(THREAD.upper()), True)
+            ipc.fcntl.flock(owner, ipc.fcntl.LOCK_UN)
+            self.assertIs(ipc.writer_is_busy(THREAD), False)
+            ipc.fcntl.flock(owner, ipc.fcntl.LOCK_EX | ipc.fcntl.LOCK_NB)
+        self.assertEqual(self.path.read_bytes(), b'unchanged')
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_unsafe_unknown_and_redirected_lock_layouts_are_not_treated_as_free(self):
+        for identifier in ('', '../' + THREAD, None):
+            self.assertIsNone(ipc.writer_is_busy(identifier))
+        self.path.mkdir()
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+        self.path.rmdir()
+        target = self.home / 'other'
+        target.touch(mode=0o600)
+        self.path.symlink_to(target)
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+        self.path.unlink()
+        os.link(target, self.path)
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+        self.path.unlink()
+        self.path.touch(mode=0o600)
+        self.path.chmod(0o666)
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+        self.path.unlink()
+        self.locks.chmod(0o777)
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+        self.locks.rmdir()
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+        self.locks.symlink_to(self.home, target_is_directory=True)
+        self.assertIsNone(ipc.writer_is_busy(THREAD))
+
+    def test_unavailable_only_before_handshake_on_missing_or_refused_socket(self):
+        path = self.home / 'ipc.sock'
+        with self.assertRaises(ipc.DesktopUnavailable) as missing:
+            ipc.DesktopIPC(path)
+        self.assertFalse(missing.exception.outcome_unknown)
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(path))
+        path.chmod(0o600)
+        with self.assertRaises(ipc.DesktopUnavailable) as refused:
+            ipc.DesktopIPC(path)
+        self.assertIsInstance(refused.exception.__cause__, ConnectionRefusedError)
+        self.assertFalse(refused.exception.outcome_unknown)
+        self.assertTrue(path.is_socket())
+        path.chmod(0o666)
+        with self.assertRaises(ipc.DesktopIPCError) as unsafe:
+            ipc.DesktopIPC(path)
+        self.assertNotIsInstance(unsafe.exception, ipc.DesktopUnavailable)
+        path.unlink()
+        self.home.chmod(0o755)
+        with self.assertRaises(ipc.DesktopIPCError) as untrusted:
+            ipc.DesktopIPC(path)
+        self.assertNotIsInstance(untrusted.exception, ipc.DesktopUnavailable)
+
+
 class FakeRouter:
     def __init__(self, path):
         self.path = path
@@ -159,6 +237,16 @@ class DesktopIPCTests(unittest.TestCase):
         with self.assertRaises(ipc.DesktopIPCError): self.client.follow()
         with self.assertRaises(ipc.DesktopIPCError): self.client.start_turn(self.request())
 
+    def test_failed_initialize_is_not_a_missing_desktop(self):
+        def handle(value):
+            if value.get('method') == 'initialize':
+                self.router.error(value, 'request-version-mismatch'); return True
+        self.router.handler = handle
+        with self.assertRaises(ipc.DesktopIPCError) as caught:
+            ipc.DesktopIPC(self.path, timeout=1)
+        self.assertNotIsInstance(caught.exception, ipc.DesktopUnavailable)
+        self.assertEqual([v['method'] for v in self.router.received], ['initialize'])
+
     def test_no_owner_is_distinct_from_unsupported_version(self):
         def handle(value):
             if value.get('method') == 'thread-owner-discovery':
@@ -268,6 +356,19 @@ class DesktopIPCTests(unittest.TestCase):
             result = client._request('thread-follower-read-model-settings', {'conversationId': THREAD}, target=OWNER, timeout=0.05)
         self.assertEqual(result['settings']['model'], 'test')
         self.assertEqual(self.wait_received('thread-follower-read-model-settings')[0]['timeoutMs'], 50)
+
+    def test_status_only_discovery_can_stop_waiting_when_router_does_not_answer(self):
+        self.router.handler = lambda value: value.get('method') == 'thread-owner-discovery'
+        self.client = ipc.DesktopIPC(self.path, timeout=1)
+        with mock.patch.object(ipc, 'ROUTER_DISCOVERY_TIMEOUT', 2):
+            start = time.monotonic()
+            with self.assertRaisesRegex(ipc.DesktopIPCError, 'timed out') as caught:
+                self.client.discover_owner(THREAD, budget=0.05)
+            self.assertLess(time.monotonic() - start, 1.0)
+        self.assertFalse(caught.exception.outcome_unknown)
+        self.assertIsNone(self.client.owner_id)
+        self.assertEqual(len(self.wait_received('thread-owner-discovery')), 1)
+        self.assertFalse(self.client._pending)
 
     def test_session_reset_invalidates_owner_and_unblocks_waiters(self):
         client = self.connect()

@@ -1,5 +1,11 @@
 import type { CodexEvent, CodexModel } from './types';
 
+export function desktopChatHint(locale: 'zh' | 'en'): string {
+  return locale === 'zh'
+    ? '此对话正被占用，Overleaf 暂时无法通过 Codex 桌面发送消息。可在桌面端继续，或等其他任务结束后完全退出桌面应用，再回到这里重试。'
+    : 'This chat is in use. Overleaf can’t reach it through Codex Desktop. Continue there, or quit the desktop app after other work finishes and retry here.';
+}
+
 export type ConnectionState = 'unknown' | 'checking' | 'connected' | 'reconnecting' | 'offline' | 'auth-required';
 export interface CatalogueState {
   models?: CodexModel[];
@@ -9,6 +15,8 @@ export interface CatalogueState {
   message?: string;
   diagnostic?: string;
   connectionKind?: CodexEvent['connectionKind'];
+  conversationId?: string;
+  conversationRoute?: CodexEvent['conversationRoute'];
   projectReaderReady?: boolean;
   readerError?: string;
   checkedAt?: number;
@@ -72,7 +80,8 @@ export class CodexCatalogue {
         }
         this.loadedAt = this.now(); this.retries = 0;
         this.publish({ loading: false, connection: 'connected', models: result.models, message: result.message,
-          checkedAt:this.loadedAt,connectionKind:result.connectionKind,projectReaderReady:result.projectReaderReady,readerError:result.readerError });
+          checkedAt:this.loadedAt,connectionKind:result.connectionKind,projectReaderReady:result.projectReaderReady,readerError:result.readerError,
+          conversationId:result.conversationId,conversationRoute:result.conversationRoute });
       } catch (error) {
         if (!this.destroyed && generation === this.generation && failureRevision===this.failureRevision) {
           const message = error instanceof Error ? error.message : String(error);

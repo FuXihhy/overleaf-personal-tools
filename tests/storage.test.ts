@@ -1,10 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SETTINGS } from '../src/core/types';
 import { loadSettings, saveDefaults, saveSettings, validateSettings } from '../src/settings/storage';
+import { browserForm, effectiveSettings, managedPreferences } from '../src/settings/personal-tools';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('settings validation and persistence', () => {
+  it('applies sparse host defaults only to unconfigured projects and preserves browser values across saves and removal', () => {
+    const base = {...DEFAULT_SETTINGS};
+    const host = managedPreferences({defaults:{completion:false,preview:false},project:{texCompiler:'xelatex',preview:true}});
+    const inherited = effectiveSettings(base, host, false);
+    expect(inherited).toMatchObject({completion:false,preview:true,texCompiler:'xelatex'});
+    expect(effectiveSettings(base,host,true)).toMatchObject({completion:true,preview:true,texCompiler:'xelatex'});
+    const saved = {...browserForm(inherited,base),rootFile:'new.tex'};
+    expect(saved).toEqual({...base,rootFile:'new.tex'});
+    expect(effectiveSettings(saved,managedPreferences({}),true)).toEqual(saved);
+    expect(managedPreferences({defaults:{completion:'true',rootFile:'private'},project:{texCompiler:'unknown'}})).toEqual({defaults:{},project:{}});
+  });
   it('validates bounded per-project preview source settings and migrates missing choices to defaults', () => {
     expect(validateSettings({}).previewSources).toBeUndefined();
     expect(validateSettings({ previewSources: [] }).previewSources).toBeUndefined();

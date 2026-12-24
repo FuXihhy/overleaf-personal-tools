@@ -11,7 +11,7 @@ const mocks=vi.hoisted(()=>({
   model:undefined as (()=>PanelModel)|undefined,
   cooldownUntil:0,
   discover:vi.fn(),buildIndex:vi.fn(),renderTex:vi.fn(),renderFormula:vi.fn(),renderPdf:vi.fn(),cancelLocal:vi.fn(),saveSettings:vi.fn(),reconnectEditor:vi.fn(),
-  ui:{update:vi.fn(),refreshForm:vi.fn(),destroy:vi.fn()},
+  ui:{update:vi.fn(),refreshForm:vi.fn(),flushCodexSettings:vi.fn(),destroy:vi.fn()},
 }));
 vi.mock('../src/overleaf/project-source',()=>({OverleafProjectSource:class {
   discover=mocks.discover;setRootPath=vi.fn();setLiveDocument=vi.fn();observeNativeRoot=vi.fn();invalidate=vi.fn();
@@ -40,6 +40,19 @@ const popup=()=>document.querySelector<HTMLElement>('.opt-formula-popup')!;
 const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();await vi.dynamicImportSettled();};
 const advance=async(ms:number)=>{await vi.advanceTimersByTimeAsync(ms);await flush();};
 function deferred<T>() {let resolve!:(value:T)=>void;let reject!:(reason?:unknown)=>void;const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};}
+function visualFormula(tex:string) {
+  const editor=document.createElement('div');editor.className='cm-editor';
+  const widget=document.createElement('span');widget.className='ol-cm-math';widget.dataset.optVisualId='v900-1';
+  const native=document.createElement('span');native.textContent='Native formula';widget.append(native);editor.append(widget);document.body.append(editor);
+  window.dispatchEvent(new CustomEvent('opt:visual-math',{detail:JSON.stringify({view:'v900',formulas:[{id:'v900-1',tex,display:false}]})}));
+  return {widget,native};
+}
+function packageIndex(...names:string[]):ProjectIndex {
+  const packages=names.map(name=>({name,options:[],source:'main.tex'}));
+  return {...emptyIndex(),packages,files:['main.tex'],
+    previewSources:packages.map(pkg=>({id:'package:'+pkg.name,kind:'package' as const,name:pkg.name})),
+    previewEvents:packages.map(pkg=>({sourceId:'package:'+pkg.name,type:'package' as const,package:pkg}))};
+}
 
 let events:Array<{target:EventTarget;type:string;listener:EventListenerOrEventListenerObject;options?:boolean|AddEventListenerOptions}>;
 let observers:MutationObserver[];
@@ -77,6 +90,19 @@ afterEach(()=>{
 });
 
 describe('content preview lifecycle through bridge events',()=>{
+  it('uses the host choice in the editor while saving the editable browser values',async()=>{
+    window.dispatchEvent(new Event('pagehide'));
+    vi.resetModules();
+    chrome.runtime.sendMessage=vi.fn(async()=>({project:{preview:false,texCompiler:'lualatex'}})) as typeof chrome.runtime.sendMessage;
+    const runtimeSettings:Settings[]=[];
+    window.addEventListener('opt:configuration',event=>runtimeSettings.push(JSON.parse((event as CustomEvent<string>).detail).settings));
+    await import('../src/content');await flush();
+    expect(mocks.model!().personalToolsOverrides).toBe(true);
+    expect(mocks.model!().settings.preview).toBe(true);
+    await mocks.actions!.save({...mocks.model!().settings,extraFilesMode:'none'});
+    expect(mocks.saveSettings).toHaveBeenLastCalledWith('0123456789abcdef01234567',expect.objectContaining({preview:true,texCompiler:'pdflatex'}));
+    expect(runtimeSettings.at(-1)).toMatchObject({preview:false,texCompiler:'lualatex'});
+  });
   it('restores a failed editor only after a confirmed reconnect without reading project files again',async()=>{
     emit({type:'error',message:'Synthetic editor failure'});
     const connected=deferred<void>();mocks.reconnectEditor.mockReturnValueOnce(connected.promise);
@@ -153,6 +179,73 @@ describe('content preview lifecycle through bridge events',()=>{
     expect(mocks.renderFormula.mock.lastCall?.[1].macros).toEqual([]);expect(mocks.renderFormula.mock.lastCall?.[1].packages).toEqual([]);
     expect(mocks.model!().index.commands).toEqual(completions);expect(configurations.at(-1)).toEqual(completions);
     expect(mocks.discover).toHaveBeenCalledTimes(reads);expect(mocks.buildIndex).toHaveBeenCalledTimes(builds);
+  });
+
+  it.each([
+    ['physics',String.raw`\Tr_{\delta=0}`],
+    ['physics',String.raw`\pdv{f}{x}`],
+    ['physics',String.raw`\qty(\frac{a}{b})`],
+    ['cancel',String.raw`\cancel{x}`],
+  ])('renders a Visual formula using only %s package commands: %s',async(packageName,tex)=>{
+    const index=packageIndex(packageName);mocks.buildIndex.mockResolvedValueOnce(index);await mocks.actions!.refresh();
+    const {widget,native}=visualFormula(tex);await advance(16);
+    expect(mocks.renderFormula).toHaveBeenCalledOnce();
+    expect(mocks.renderFormula).toHaveBeenCalledWith(tex,expect.objectContaining({macros:[],packages:index.packages}),false);
+    expect(widget.dataset.optVisualRendered).toBe('true');expect(widget.querySelector('.opt-visual-math-body svg')).not.toBeNull();
+    expect(widget.contains(native)).toBe(true);
+  });
+
+  it('stops Visual package rendering when its source is disabled while retaining completions',async()=>{
+    mocks.buildIndex.mockResolvedValueOnce(packageIndex('physics'));await mocks.actions!.refresh();
+    const {widget,native}=visualFormula(String.raw`\Tr_{\delta=0}`);await advance(16);
+    expect(widget.dataset.optVisualRendered).toBe('true');expect(mocks.renderFormula).toHaveBeenCalledOnce();
+    const completions=mocks.model!().index.commands;
+    expect(completions.some(command=>command.name==='Tr')).toBe(true);
+    await mocks.actions!.save({...mocks.model!().settings,previewSources:[{id:'package:physics',enabled:false}]});await advance(16);
+    expect(widget.dataset.optVisualRendered).toBeUndefined();expect(widget.firstElementChild).toBe(native);
+    expect(widget.querySelector('.opt-visual-math-body')).toBeNull();expect(mocks.renderFormula).toHaveBeenCalledOnce();
+    expect(mocks.model!().index.commands).toEqual(completions);
+    await mocks.actions!.save({...mocks.model!().settings,previewSources:[{id:'package:physics',enabled:true}]});await advance(16);
+    expect(widget.dataset.optVisualRendered).toBe('true');expect(mocks.renderFormula).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves ordinary native Visual formulas alone even when a package is enabled',async()=>{
+    mocks.buildIndex.mockResolvedValueOnce(packageIndex('physics'));await mocks.actions!.refresh();
+    const {widget,native}=visualFormula(String.raw`x^2+\frac{a}{b}`);await advance(16);
+    expect(mocks.renderFormula).not.toHaveBeenCalled();expect(widget.dataset.optVisualRendered).toBeUndefined();
+    expect(widget.children).toHaveLength(1);expect(widget.firstElementChild).toBe(native);
+  });
+
+  it('restores a package command when its same-name custom macro source is disabled, including after rebuilding',async()=>{
+    const macro={name:'Tr',body:String.raw`\operatorname{customTrace}`,args:0,raw:String.raw`\renewcommand{\Tr}{\operatorname{customTrace}}`,kind:'renewcommand',source:'macros.sty',offset:0,supported:true};
+    const base=packageIndex('physics');
+    const index:ProjectIndex={...base,macros:[macro],files:['main.tex','macros.sty'],
+      commands:[{name:'Tr',source:'macros.sty',preview:'supported'}],
+      previewSources:[...base.previewSources!,{id:'file:macros.sty',kind:'file',name:'macros.sty',path:'macros.sty'}],
+      previewEvents:[...base.previewEvents!,{sourceId:'file:macros.sty',type:'macro',macro}]};
+    mocks.buildIndex.mockResolvedValue(index);await mocks.actions!.refresh();
+    const {widget}=visualFormula(String.raw`\Tr_{\delta=0}`);await advance(16);
+    expect(mocks.renderFormula.mock.lastCall?.[1].macros).toEqual([macro]);
+    const completions=mocks.model!().index.commands;
+    await mocks.actions!.save({...mocks.model!().settings,previewSources:[{id:'file:macros.sty',enabled:false}]});await advance(16);
+    expect(widget.dataset.optVisualRendered).toBe('true');expect(mocks.renderFormula).toHaveBeenCalledTimes(2);
+    expect(mocks.renderFormula.mock.lastCall?.[1].macros).toEqual([]);
+    expect(mocks.renderFormula.mock.lastCall?.[1].commands.find((command:{name:string})=>command.name==='Tr')?.source).toBe('package:physics');
+    expect(mocks.model!().index.commands).toEqual(completions);
+    expect(mocks.model!().index.commands.find(command=>command.name==='Tr')?.source).toBe('macros.sty');
+    mocks.renderFormula.mockClear();await mocks.actions!.refresh();await advance(16);
+    expect(widget.dataset.optVisualRendered).toBe('true');expect(mocks.renderFormula).toHaveBeenCalledOnce();
+    expect(mocks.renderFormula.mock.lastCall?.[1].macros).toEqual([]);
+    expect(mocks.renderFormula.mock.lastCall?.[1].commands.find((command:{name:string})=>command.name==='Tr')?.source).toBe('package:physics');
+    expect(mocks.model!().index.commands).toEqual(completions);
+  });
+
+  it('does not claim a package command whose preview support is ambiguous',async()=>{
+    mocks.buildIndex.mockResolvedValueOnce(packageIndex('physics','siunitx'));await mocks.actions!.refresh();
+    const {widget,native}=visualFormula(String.raw`\qty{x}`);await advance(16);
+    expect(mocks.model!().index.commands.find(command=>command.name==='qty')?.preview).toBe('unsupported');
+    expect(mocks.renderFormula).not.toHaveBeenCalled();expect(widget.dataset.optVisualRendered).toBeUndefined();
+    expect(widget.firstElementChild).toBe(native);
   });
 
   it('keeps mounted Visual math intact for unrelated settings and refreshes it when its source or preview is changed',async()=>{

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { allowedNativeSender } from '../src/background';
 import { registerCodexHistory, registerCodexTransport } from '../src/codex/background';
 import { CodexClient } from '../src/codex/client';
-import { CODEX_NATIVE_HOST, CODEX_PORT } from '../src/codex/types';
+import { CODEX_NATIVE_HOST, CODEX_PORT, DEFAULT_CODEX_SETTINGS } from '../src/codex/types';
 
 const EXTENSION = 'pffppbkokpnfafpechmlambifflkmbbn';
 const PROJECT = '0123456789abcdef01234567';
@@ -45,6 +45,74 @@ function clientHarness() {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('Codex native broker', () => {
+  const settingsKey = `codex:${ACCOUNT}:${PROJECT}:settings`;
+  const elevated = (accessMode:'research'|'full'='research') => ({
+    ...request(),accountId:ACCOUNT,settings:{...DEFAULT_CODEX_SETTINGS,accessMode},
+  });
+  const flushBroker = async () => { for (let n=0;n<8;n++)await Promise.resolve(); };
+  it.each(['research','full'] as const)('verifies %s access independently from the project page for asks and steering',async accessMode=>{
+    const h=broker(),port=h.open(),ask=elevated(accessMode);
+    const read=vi.fn(async()=>({[settingsKey]:ask.settings}));
+    vi.stubGlobal('chrome',{storage:{local:{get:read}}});
+    port.receive(ask);expect(h.native).toHaveLength(0);
+    await flushBroker();expect(read).toHaveBeenCalledWith(settingsKey);
+    expect(h.native[0].postMessage).toHaveBeenCalledWith(ask);
+    const steer={...ask,id:'addition',op:'steer',expectedConversationId:'01a18cbd-8295-7070-8093-1902e8a20546',expectedTurnId:'current'};
+    read.mockResolvedValueOnce({[settingsKey]:{...ask.settings,enabled:false}});
+    port.receive(steer);await flushBroker();
+    expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({id:'addition',type:'error',notAccepted:true,errorCode:'access_unverified'}));
+    expect(h.native[0].postMessage).toHaveBeenCalledTimes(1);
+    const second=h.open();second.receive(request('busy'));
+    expect(second.postMessage).toHaveBeenCalledWith(expect.objectContaining({id:'busy',type:'error'}));
+    port.receive({...steer,id:'retry'});await flushBroker();
+    expect(h.native[0].postMessage).toHaveBeenLastCalledWith({...steer,id:'retry'});
+    h.stop();
+  });
+  it('does not forward an elevated request on unverified, revoked, mismatched or API settings',async()=>{
+    const h=broker(),port=h.open(),ask=elevated('full');
+    const read=vi.fn()
+      .mockRejectedValueOnce(new Error('Storage unavailable'))
+      .mockResolvedValueOnce({[settingsKey]:DEFAULT_CODEX_SETTINGS})
+      .mockResolvedValueOnce({[settingsKey]:{...ask.settings,accessMode:'research'}})
+      .mockResolvedValueOnce({[settingsKey]:{...ask.settings,providerId:'22222222-2222-2222-2222-222222222222'}});
+    vi.stubGlobal('chrome',{storage:{local:{get:read}}});
+    for(let i=0;i<4;i++){
+      port.receive(ask);await flushBroker();
+      expect(port.postMessage).toHaveBeenCalledTimes(i+1);
+      expect(port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({id:ask.id,type:'error',notAccepted:true,errorCode:'access_unverified'}));
+    }
+    expect(h.native).toHaveLength(0);
+    const other=h.open();other.receive(request('ordinary'));
+    expect(h.native[0].postMessage).toHaveBeenCalledExactlyOnceWith(request('ordinary'));
+    h.stop();
+  });
+  it.each(['cancel','disconnect'])('cannot dispatch a late elevated request after %s during authorization',async action=>{
+    const h=broker(),port=h.open(),other=h.open(),ask=elevated();
+    let resolve!:(result:unknown)=>void;
+    const read=vi.fn(()=>new Promise(done=>{resolve=done;}));
+    vi.stubGlobal('chrome',{storage:{local:{get:read}}});
+    port.receive(ask);other.receive(request('busy'));
+    expect(other.postMessage).toHaveBeenCalledWith(expect.objectContaining({id:'busy',type:'error'}));
+    if(action==='cancel'){
+      port.receive(request('stop','cancel'));
+      expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({id:ask.id,type:'error',notAccepted:true}));
+      expect(port.postMessage).toHaveBeenCalledWith({id:'stop',type:'done'});
+    } else port.disconnected();
+    other.receive(request('next'));resolve({[settingsKey]:ask.settings});await flushBroker();
+    expect(h.native).toHaveLength(1);expect(h.native[0].postMessage).toHaveBeenCalledExactlyOnceWith(request('next'));
+    h.stop();
+  });
+  it('forwards response snapshots without releasing the turn lock and carries activity through done', () => {
+    const h = broker(), port = h.open(); port.receive(request('answer'));
+    const response = { id: 'answer', type: 'response', text: '', activity: 'Reading source', activityStatus: 'active' };
+    h.native[0].receive(response); expect(port.postMessage).toHaveBeenLastCalledWith(response);
+    const second = h.open(); second.receive(request('overlap'));
+    expect(second.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'overlap', type: 'error' }));
+    const done = { ...response, type: 'done', text: 'Final answer', activityStatus: 'completed' };
+    h.native[0].receive(done); expect(port.postMessage).toHaveBeenLastCalledWith(done);
+    second.receive(request('next')); expect(h.native[1].postMessage).toHaveBeenLastCalledWith(request('next'));
+    h.stop();
+  });
   it('uploads source chunks beside an active answer without holding or releasing its turn lock', () => {
     vi.useFakeTimers(); const h=broker(),port=h.open(),uploadId='12345678-1234-4234-8234-123456789abc';
     port.receive(request('answer'));
@@ -234,6 +302,22 @@ describe('Codex page client', () => {
 });
 
 describe('bounded project-local display history', () => {
+  it('roundtrips separate activity and answer fields while enforcing the shared cache budget', async () => {
+    let listener!: (raw: unknown, sender: chrome.runtime.MessageSender, respond: (value: unknown) => void) => boolean | undefined;
+    const runtime = { id: EXTENSION, onMessage: { addListener: (fn: typeof listener) => { listener = fn; } } };
+    const values: Record<string, unknown> = {};
+    const storage = { get: async () => values, set: vi.fn(async (next: Record<string, unknown>) => { Object.assign(values, next); }) };
+    registerCodexHistory(runtime as unknown as typeof chrome.runtime, storage as unknown as chrome.storage.StorageArea, allowedNativeSender);
+    const assistant = { role: 'assistant', text: 'Final answer', activity: 'Read the manuscript', activityStatus: 'completed' };
+    const messages = [{ role: 'user', text: 'Explain' }, assistant];
+    const dispatch = (action: string, records: unknown = messages) => new Promise(resolve => listener({ type: 'opt:codex-history', projectId: PROJECT, accountId: ACCOUNT, action, messages: records }, sender(), resolve));
+    expect(await dispatch('write')).toEqual({ ok: true });
+    expect(await dispatch('read')).toEqual({ messages });
+    for (const change of [{ role: 'user' }, { activity: false }, { activityStatus: 'unknown' }, { text: 'x'.repeat(250_000), activity: 'x'.repeat(150_001) }]) {
+      expect(await dispatch('write', [{ ...assistant, ...change }])).toEqual({ ok: false });
+    }
+    expect(storage.set).toHaveBeenCalledOnce();
+  });
   it('roundtrips answer quotes with editor selections and rejects invalid or oversized answer quote histories',async()=>{
     let listener!: (raw:unknown,sender:chrome.runtime.MessageSender,respond:(value:unknown)=>void)=>boolean|undefined;
     const runtime={id:EXTENSION,onMessage:{addListener:(fn:typeof listener)=>{listener=fn;}}};

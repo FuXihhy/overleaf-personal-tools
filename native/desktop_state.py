@@ -1,8 +1,8 @@
 """Bounded, in-memory follower state for the desktop's version 11 IPC stream.
 
 Snapshots and Immer patches are display state, never executable instructions.
-The mirror is needed to preserve array-index semantics; only final-answer text
-and a small set of turn identifiers/statuses are exposed, and nothing is saved.
+The mirror preserves array-index semantics and separates visible commentary
+from final answers. Hidden reasoning and tool payloads are never exposed.
 """
 import copy
 import json
@@ -14,6 +14,78 @@ MAX_STATE_NODES = 100000
 MAX_STATE_DEPTH = 64
 MAX_PATCHES = 10000
 MAX_ANSWER_BYTES = 450000
+
+
+class AssistantResponse:
+    """Keep only displayable agent messages, keyed by their stable item IDs.
+
+    Phase-less deltas are provisional activity until metadata arrives;
+    completed phase-less items retain legacy final-answer
+    semantics. Reasoning/tool items and asynchronous deliveries are never read.
+    """
+    def __init__(self):
+        self.items = {}
+
+    def update(self, item, completed=False, canonical=False, fallback='answer'):
+        if not isinstance(item, dict) or item.get('type') != 'agentMessage':
+            return
+        key = str(item.get('id', fallback))[:300]
+        previous = self.items.get(key, {})
+        # Delayed starts cannot reopen a completed canonical item and let a
+        # repeated delta append its content for a second time.
+        if previous.get('completed') and not completed and not canonical:
+            return
+        if item.get('delivery') == 'async':
+            self.items[key] = {'phase': 'excluded', 'text': '', 'completed': True}
+            return
+        phase = item.get('phase', previous.get('phase', None if canonical or completed else 'pending'))
+        if phase == 'pending' and (canonical or completed):
+            phase = None
+        if phase not in (None, 'final_answer', 'commentary', 'pending'):
+            self.items[key] = {'phase': 'excluded', 'text': '', 'completed': True}
+            return
+        text = item.get('text')
+        if not isinstance(text, str):
+            text = previous.get('text', '')
+        elif not text and not canonical and not completed and previous.get('text'):
+            text = previous['text']
+        self.items[key] = {'phase': phase, 'text': text, 'completed': completed}
+
+    def delta(self, key, text, phase='pending'):
+        key = str(key)[:300]
+        previous = self.items.get(key)
+        if previous and (previous['completed'] or previous['phase'] == 'excluded'):
+            return
+        if not previous:
+            previous = {'phase': phase if phase in (None, 'final_answer', 'commentary', 'pending') else 'excluded', 'text': '', 'completed': False}
+            self.items[key] = previous
+        elif phase != 'pending':
+            previous['phase'] = phase if phase in (None, 'final_answer', 'commentary') else 'excluded'
+        if previous['phase'] != 'excluded':
+            previous['text'] += text
+
+    def confirmed_activity(self):
+        """Internal provenance for history recovery, never a third wire channel."""
+        return '\n\n'.join(item['text'] for item in self.items.values()
+                           if item['phase'] == 'commentary' and item['text'])
+
+    def ingest(self, items, completed=False):
+        for index, item in enumerate(items if isinstance(items, list) else []):
+            self.update(item, completed=completed, canonical=True, fallback='item:' + str(index))
+
+    def view(self, status='inProgress', bounded=True):
+        answer = '\n\n'.join(item['text'] for item in self.items.values()
+                             if item['phase'] in (None, 'final_answer') and item['text'])
+        activity = '\n\n'.join(item['text'] for item in self.items.values()
+                               if item['phase'] in ('commentary', 'pending') and item['text'])
+        # Include both channels in the byte bound. Escaped control characters
+        # can otherwise exceed Chrome's 1 MiB native frame despite a small text.
+        if bounded and (len((answer + activity).encode('utf-8')) > MAX_ANSWER_BYTES or len(json.dumps([answer, activity], ensure_ascii=False).encode('utf-8')) > 900000):
+            raise DesktopAnswerTooLarge('Desktop answer exceeds the response limit.')
+        state = 'interrupted' if status in ('interrupted', 'failed') else 'completed' if answer or status == 'completed' else 'active'
+        return {'text': answer, 'activity': activity, 'activityStatus': state}
+
+
 _THREAD = re.compile(r'^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$')
 _UNSAFE_KEYS = {'__proto__', 'prototype', 'constructor'}
 
@@ -220,15 +292,15 @@ class DesktopThreadState:
         if result is None:
             return None
         messages = []
-        for item in value.get('items', []) if isinstance(value.get('items'), list) else []:
-            if not isinstance(item, dict) or item.get('type') != 'agentMessage' or item.get('phase') not in (None, 'final_answer') or item.get('delivery') == 'async' or not isinstance(item.get('text'), str):
+        for index, item in enumerate(value.get('items', []) if isinstance(value.get('items'), list) else []):
+            if not isinstance(item, dict) or item.get('type') != 'agentMessage' or item.get('phase') not in (None, 'final_answer', 'commentary') or item.get('delivery') == 'async' or not isinstance(item.get('text'), str):
                 continue
             text = item['text']
-            messages.append({'id': str(item.get('id', 'answer'))[:300], 'type': 'agentMessage', 'text': text})
-        answer = '\n\n'.join(item['text'] for item in messages)
-        if len(answer.encode('utf-8')) > MAX_ANSWER_BYTES:
-            raise DesktopAnswerTooLarge('Desktop answer exceeds the response limit.')
-        result['text'] = answer
+            messages.append({'id': str(item.get('id', 'item:' + str(index)))[:300], 'type': 'agentMessage', 'text': text,
+                             'phase': item.get('phase')})
+        response = AssistantResponse()
+        response.ingest(messages)
+        result.update(response.view(result['status']))
         result['items'] = messages
         error = value.get('error')
         if isinstance(error, dict) and isinstance(error.get('message'), str):

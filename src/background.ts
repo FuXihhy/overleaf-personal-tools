@@ -4,6 +4,7 @@ import { isOverleafOrigin } from './overleaf/origin';
 import { registerCloudCoordinator } from './cloud-coordinator-background';
 import { registerCodexTransport, registerCodexHistory } from './codex/background';
 import { registerProjectCacheLifecycle } from './codex/cache-lifecycle';
+import { managedPreferences } from './settings/personal-tools';
 
 export const TEX_NATIVE_HOST = 'com.overleaf.personal_tools';
 const TIMEOUT_MS = 30_000;
@@ -19,6 +20,7 @@ export interface NativePort {
 export interface NativeRuntime {
   id: string;
   readonly lastError?: { message?: string };
+  getPlatformInfo?(): Promise<chrome.runtime.PlatformInfo>;
   connectNative(name: string): NativePort;
   onMessage: { addListener(listener: Listener): void; removeListener(listener: Listener): void };
 }
@@ -154,6 +156,37 @@ export function registerNativeTransport(runtime: NativeRuntime, tabRemoval?: Tab
 
   const listener: Listener = (message, sender, respond) => {
     const data = object(message);
+    if (data?.type === 'opt:personal-tools-settings') {
+      if (!allowedNativeSender(sender, runtime.id) || !onlyKeys(data, ['type'])) {
+        respond({});
+        return false;
+      }
+      // Derive scope from the validated tab. The caller cannot choose another
+      // project or a file path. This probe never calls the compiler or Codex.
+      const projectId = new URL(sender.url!).pathname.split('/')[2].toLowerCase();
+      let port: NativePort | undefined;
+      let finished = false;
+      const finish = (value?: unknown) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        try { respond(managedPreferences(value)); } catch { /* Tab already closed. */ }
+        try { port?.disconnect(); } catch { /* Port already disconnected. */ }
+      };
+      const timer = setTimeout(finish, 2500);
+      void (async () => {
+        if ((await runtime.getPlatformInfo?.())?.os !== 'mac' || finished) { finish(); return; }
+        const id = crypto.randomUUID();
+        port = runtime.connectNative(TEX_NATIVE_HOST);
+        port.onDisconnect.addListener(() => { void runtime.lastError; finish(); });
+        port.onMessage.addListener(reply => {
+          const value = object(reply);
+          finish(value?.id === id ? value.preferences : undefined);
+        });
+        port.postMessage({ version: 1, op: 'personal-tools-settings', id, projectId });
+      })().catch(() => finish());
+      return true;
+    }
     if (!data || !['opt:local-status', 'opt:local-render', 'opt:local-cancel'].includes(String(data.type))) return undefined;
     const status = data.type === 'opt:local-status';
     const fail = (reason: string) => respond(status ? { available: false, message: reason } : { diagnostics: [reason] });

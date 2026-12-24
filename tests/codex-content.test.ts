@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { webcrypto } from 'node:crypto';
 import { DEFAULT_SETTINGS, emptyIndex, type ProjectIndex } from '../src/core/types';
-import { DEFAULT_CODEX_SETTINGS, type CodexEvent, type CodexMessage } from '../src/codex/types';
+import { DEFAULT_CODEX_SETTINGS, type CodexEvent, type CodexMessage, type CodexSettings } from '../src/codex/types';
 import type { CodexPanelOptions } from '../src/codex/panel';
 import type { PanelActions, PanelModel } from '../src/settings/native-panel';
 
@@ -11,11 +11,11 @@ const mocks = vi.hoisted(() => ({
   model: undefined as (() => PanelModel) | undefined,
   panelOptions: undefined as CodexPanelOptions | undefined,
   discover: vi.fn(), readFile: vi.fn(), captureFull: vi.fn(), sourceRequest: vi.fn(), buildIndex: vi.fn(), request: vi.fn(), close: vi.fn(),
-  loadMessages: vi.fn(), saveMessages: vi.fn(), saveDefaults: vi.fn(), saveCodexSettings: vi.fn(),
+  loadMessages: vi.fn(), saveMessages: vi.fn(), saveDefaults: vi.fn(), saveCodexSettings: vi.fn(), loadCodexSettings:vi.fn(), storedCodexSettings:undefined as CodexSettings|undefined,
   revealSource: vi.fn(), sourceCheck: vi.fn(), acquireCachePage: vi.fn(),
   renderedMacros: [] as string[][],
-  panel: { setCacheNotice:vi.fn(), setConnection:vi.fn(), appendMessage: vi.fn(), setMessages: vi.fn(), syncMessages:vi.fn(), isOpen:vi.fn(), setRemoteState:vi.fn(), setAssistantText: vi.fn(), setSelection: vi.fn(), clearSelection: vi.fn(), clearAnswerQuote: vi.fn(), setStatus: vi.fn(), setBusy: vi.fn(), update: vi.fn(), destroy: vi.fn(), setHistoryPaging:vi.fn(), prependMessages:vi.fn(),setPosition:vi.fn(),setQueue:vi.fn(),setSteering:vi.fn(),insertSteeringMessage:vi.fn() },
-  ui: { update: vi.fn(), refreshForm: vi.fn(), destroy: vi.fn() },
+  panel: { setConversation:vi.fn(), setCacheNotice:vi.fn(), setConnection:vi.fn(), appendMessage: vi.fn(), setMessages: vi.fn(), syncMessages:vi.fn(), isOpen:vi.fn(), setRemoteState:vi.fn(), setAssistantText: vi.fn(), setAssistantResponse: vi.fn(), setSelection: vi.fn(), clearSelection: vi.fn(), clearAnswerQuote: vi.fn(), setStatus: vi.fn(), setBusy: vi.fn(), update: vi.fn(), destroy: vi.fn(), setHistoryPaging:vi.fn(), prependMessages:vi.fn(),setPosition:vi.fn(),setQueue:vi.fn(),setSteering:vi.fn(),insertSteeringMessage:vi.fn() },
+  ui: { update: vi.fn(), refreshForm: vi.fn(), flushCodexSettings:vi.fn(), destroy: vi.fn() },
 }));
 vi.mock('../src/overleaf/project-source', () => ({ OverleafProjectSource: class {
   discover = mocks.discover; readFile = mocks.readFile; captureFull = mocks.captureFull; setRootPath = vi.fn(); setLiveDocument = vi.fn(); observeNativeRoot = vi.fn(); invalidate = vi.fn();
@@ -33,10 +33,11 @@ vi.mock('../src/codex/client', () => ({ CodexClient: class { request = (op: stri
 vi.mock('../src/codex/cache-lifecycle', () => ({ createProjectCachePage: () => ({ acquire: mocks.acquireCachePage }) }));
 vi.mock('../src/codex/storage', () => ({
   codexStorageKey: (project: string, account?: string) => `codex:${account}:${project}`,
-  loadCodexSettings: async () => ({ ...DEFAULT_CODEX_SETTINGS }), saveCodexSettings: mocks.saveCodexSettings, saveCodexDefaults: mocks.saveDefaults,
+  loadCodexSettings:mocks.loadCodexSettings, saveCodexSettings:async(project:string,account:string|undefined,settings:CodexSettings)=>{await mocks.saveCodexSettings(project,account,settings);mocks.storedCodexSettings={...settings};}, saveCodexDefaults: mocks.saveDefaults,
   loadCodexPanelPosition:async()=> 'left',saveCodexPanelPosition:vi.fn(),
   loadCodexClickToCopy:async()=>false,saveCodexClickToCopy:vi.fn(),loadCodexCopyToast:async()=>false,saveCodexCopyToast:vi.fn(),
   loadCodexBusyMessageBehavior:async()=> 'queue',saveCodexBusyMessageBehavior:vi.fn(),
+  loadCodexAskForTitle:async()=>false,saveCodexAskForTitle:vi.fn(),
   loadCodexMessages: mocks.loadMessages, saveCodexMessages: mocks.saveMessages,
 }));
 vi.mock('../src/preview/tex-service', () => ({ TexPreviewService: class {
@@ -58,6 +59,10 @@ function withAccount() {
 const conversationId='01a18cbd-8295-7070-8093-1902e8a20546';
 const initialMessages:CodexMessage[]=[{messageId:'m1',role:'user',text:'Earlier question'},{messageId:'m2',role:'assistant',text:'Earlier answer'}];
 const historyPage=(messages=initialMessages,overrides:Partial<CodexEvent>={}):CodexEvent=>({id:'read',type:'history',conversationId,messages,remoteState:'idle',syncRevision:'a'.repeat(64),...overrides});
+const serviceStatus=(route?:CodexEvent['conversationRoute'],id=conversationId):CodexEvent=>({
+  id:'check',type:'status',available:true,authenticated:true,connectionKind:'standalone',projectReaderReady:true,
+  models:[{id:'astra',displayName:'Astra'}],...(route?{conversationId:id,conversationRoute:route}:{}),
+});
 function openForSynchronization() { mocks.panel.isOpen.mockReturnValue(true);mocks.panelOptions!.onVisibilityChange!(true); }
 
 beforeEach(() => {
@@ -73,6 +78,9 @@ beforeEach(() => {
   mocks.buildIndex.mockReset().mockResolvedValue(emptyIndex()); mocks.request.mockReset().mockResolvedValue({ id: 'test', type: 'done', text: '' });
   mocks.loadMessages.mockReset().mockResolvedValue([]); mocks.saveMessages.mockReset().mockResolvedValue(undefined);
   mocks.saveCodexSettings.mockReset().mockResolvedValue(undefined);
+  mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS};
+  mocks.loadCodexSettings.mockReset().mockImplementation(async()=>({...mocks.storedCodexSettings}));
+  mocks.ui.flushCodexSettings.mockReset().mockResolvedValue(undefined);
   mocks.revealSource.mockReset().mockResolvedValue(undefined);
   mocks.panel.isOpen.mockReset().mockReturnValue(false);
   mocks.panel.setMessages.mockImplementation(() => mocks.renderedMacros.push(mocks.panelOptions?.getIndex?.().macros.map(macro => macro.name) ?? []));
@@ -89,6 +97,135 @@ afterEach(() => {
 });
 
 describe('Codex content integration', () => {
+  it.each(['research','full'] as const)('uses the saved %s mode and removes it after returning to Project only',async accessMode=>{
+    await boot();
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,accessMode});
+    await mocks.panelOptions!.onSend('Verify the manuscript',selection);
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS});
+    await mocks.panelOptions!.onSend('Use project sources',selection);
+    const asks=mocks.request.mock.calls.filter(([op])=>op==='ask');
+    expect(asks).toHaveLength(2);
+    expect(asks[0][1]).toMatchObject({settings:{accessMode},snapshotId:'ab'.repeat(32)});
+    expect(asks[1][1].settings).not.toHaveProperty('accessMode');
+    expect(mocks.request.mock.calls.some(([op])=>op==='new-chat')).toBe(false);
+  });
+  it('shows access granted in another tab before a new user gesture can use it',async()=>{
+    await boot();
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'full'};
+    await expect(mocks.panelOptions!.onSend('Read an article',selection)).rejects.toThrow('Access mode changed to Full Codex');
+    expect(mocks.panelOptions!.getSettings().accessMode).toBe('full');
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+    expect(mocks.captureFull).not.toHaveBeenCalled();
+    await mocks.panelOptions!.onSend('Read an article',selection);
+    expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings:mocks.storedCodexSettings}),expect.any(Function));
+  });
+  it('rolls back a verified pre-dispatch worker refusal without touching conversation history',async()=>{
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'research',contextMode:'selection'};
+    await boot();mocks.request.mockImplementation(async(op,data,onEvent)=>{
+      if(op==='ask'){
+        onEvent({id:'ask',type:'error',notAccepted:true,errorCode:'access_unverified'});
+        throw new Error('Blocked');
+      }
+      return {id:'other',type:'done'};
+    });
+    await expect(mocks.panelOptions!.onSend('Verify it',selection)).rejects.toThrow('Access mode could not be verified');
+    expect(mocks.panel.setMessages.mock.lastCall![0]).toEqual([]);
+    expect(mocks.saveMessages).not.toHaveBeenCalled();
+    expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);
+  });
+  it.each(['local','another tab'] as const)('does not send with revoked access during source capture (%s)',async where=>{
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'research'};
+    await boot();
+    const source=deferred<string>();mocks.readFile.mockReturnValueOnce(source.promise);
+    const sending=mocks.panelOptions!.onSend('Verify a source',selection);await flush();
+    expect(mocks.captureFull).toHaveBeenCalledOnce();
+    if(where==='local')await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS});
+    else mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS};
+    source.resolve('Changed');
+    await expect(sending).rejects.toThrow('Access mode changed to Project only');
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+    expect(mocks.panel.setMessages.mock.lastCall![0]).toEqual([]);
+  });
+  it('waits for a pending settings write before sending the chosen model and effort',async()=>{
+    await boot();const storage=deferred<void>();
+    const settings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'gpt-6-astra',effort:'ultra'};
+    mocks.saveCodexSettings.mockReturnValueOnce(storage.promise);
+    const saving=mocks.actions!.saveCodex!(settings);mocks.request.mockClear();
+    const sending=mocks.panelOptions!.onSend('Use my new settings',selection);await flush();
+    expect(mocks.request).not.toHaveBeenCalled();
+    storage.resolve();await saving;await sending;
+    expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings}),expect.any(Function));
+  });
+  it('discards a shared settings read overtaken by a completed local model and effort save',async()=>{
+    await boot();const read=deferred<CodexSettings>(), previous={...DEFAULT_CODEX_SETTINGS};
+    mocks.loadCodexSettings.mockReturnValueOnce(read.promise);mocks.request.mockClear();
+    const sending=mocks.panelOptions!.onSend('Use the latest local selection',selection);await flush();
+    const settings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'gpt-6.2-astra',effort:'ultra'};
+    await mocks.actions!.saveCodex!(settings);
+    read.resolve(previous);await sending;
+    expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings}),expect.any(Function));
+    expect(mocks.model!().codex).toEqual(settings);
+  });
+  it('blocks a stale shared read if a concurrent local model save failed',async()=>{
+    await boot();const read=deferred<CodexSettings>();
+    mocks.loadCodexSettings.mockReturnValueOnce(read.promise);mocks.request.mockClear();
+    const sending=mocks.panelOptions!.onSend('Do not fall back after a failed save',selection);await flush();
+    mocks.saveCodexSettings.mockRejectedValueOnce(new Error('Storage failed during settings read'));
+    await expect(mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,model:'gpt-6.2-astra',effort:'ultra'})).rejects.toThrow('Storage failed');
+    read.resolve({...DEFAULT_CODEX_SETTINGS});
+    await expect(sending).rejects.toThrow('settings were not saved');expect(mocks.request).not.toHaveBeenCalled();
+  });
+  it('flushes a newly debounced form draft before accepting a shared settings read',async()=>{
+    await boot();const read=deferred<CodexSettings>();
+    mocks.loadCodexSettings.mockReturnValueOnce(read.promise);mocks.request.mockClear();
+    const sending=mocks.panelOptions!.onSend('Use the latest form draft',selection);await flush();
+    const settings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'gpt-6.2-astra',effort:'ultra'};
+    mocks.ui.flushCodexSettings.mockImplementationOnce(()=>mocks.actions!.saveCodex!(settings));
+    read.resolve({...DEFAULT_CODEX_SETTINGS});await sending;
+    expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings}),expect.any(Function));
+  });
+  it('blocks stale sending after a failed settings save, including a pending form draft',async()=>{
+    await boot();mocks.saveCodexSettings.mockRejectedValueOnce(new Error('Storage unavailable'));
+    await expect(mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,model:'gpt-6-astra',effort:'ultra'})).rejects.toThrow('Storage unavailable');
+    mocks.request.mockClear();
+    await expect(mocks.panelOptions!.onSend('Do not use old settings',selection)).rejects.toThrow('settings were not saved');
+    expect(mocks.request).not.toHaveBeenCalled();
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,contextMode:'selection'});
+    mocks.ui.flushCodexSettings.mockRejectedValueOnce(new Error('Latest form selection could not be saved'));
+    await expect(mocks.panelOptions!.onSend('Keep the draft',selection)).rejects.toThrow('Latest form selection');
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+  it('reads another page model and effort before future sends without changing conversation source',async()=>{
+    await boot();
+    const settings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'gpt-6-astra',effort:'ultra'};
+    mocks.storedCodexSettings=settings;mocks.request.mockClear();mocks.close.mockClear();
+    await mocks.panelOptions!.onSend('Use shared project settings',selection);
+    expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings}),expect.any(Function));
+    expect(mocks.close).not.toHaveBeenCalled();expect(mocks.ui.refreshForm).toHaveBeenCalled();
+    mocks.storedCodexSettings={...settings,providerId:'11111111-2222-3333-4444-555555555555'};mocks.request.mockClear();
+    await expect(mocks.panelOptions!.onSend('Keep this conversation',selection)).rejects.toThrow('Another page changed');
+    expect(mocks.request).not.toHaveBeenCalled();expect(mocks.close).not.toHaveBeenCalled();
+    expect(mocks.model!().codex?.providerId).toBeUndefined();
+  });
+  it('does not fall back to page settings when shared settings cannot be read',async()=>{
+    await boot();mocks.loadCodexSettings.mockRejectedValueOnce(new Error('Cannot read settings'));
+    mocks.request.mockClear();await expect(mocks.panelOptions!.onSend('Use saved settings',selection)).rejects.toThrow('Cannot read settings');
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+  it('keeps active and queued settings snapshots when another page edits future requests',async()=>{
+    await boot();const first=deferred<CodexEvent>();let asks=0;
+    const active={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'model-a',effort:'high'};
+    const queued={...active,model:'model-b',effort:'ultra'};
+    mocks.storedCodexSettings=active;
+    mocks.request.mockImplementation(async(op)=>op==='ask' && ++asks===1?first.promise:{id:'done',type:'done',text:'Complete'});
+    const sending=mocks.panelOptions!.onSend('First request',selection);await flush();
+    mocks.storedCodexSettings=queued;await mocks.panelOptions!.onQueue!('Captured follow-up',selection);
+    mocks.storedCodexSettings={...active,model:'model-c',effort:'low'};
+    first.resolve({id:'first',type:'done',text:'First answer'});await sending;await flush();
+    const requests=mocks.request.mock.calls.filter(([op])=>op==='ask');
+    expect(requests).toHaveLength(2);
+    expect(requests[0][1].settings).toEqual(active);expect(requests[1][1].settings).toEqual(queued);
+  });
   it('sends normal context without downloading or leasing complete project source',async()=>{
     await boot();await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,contextMode:'selection',cacheMode:'normal'});
     await mocks.panelOptions!.onSend('Explain this selection',selection);
@@ -178,6 +315,94 @@ describe('Codex content integration', () => {
     await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,contextMode:'selection',cacheMode:'normal'});
     await mocks.panelOptions!.onSend('Explain only the selection',selection);
     expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);expect(mocks.captureFull).toHaveBeenCalledOnce();
+  });
+  it.each(['desktop','unlocked'] as const)('holds a rejected handoff through unscoped checks until this conversation returns %s',async route=>{
+    withAccount();let status=serviceStatus();
+    mocks.request.mockImplementation(async(op,data,onEvent)=>{
+      if(op==='status')return status;
+      if(op==='ask'){
+        onEvent({id:'ask',type:'error',errorCode:'desktop_unavailable',notAccepted:true,conversationId});
+        throw new Error('Desktop connection lost');
+      }
+      return historyPage();
+    });
+    await boot();await mocks.actions!.checkCodex!();
+    await expect(mocks.panelOptions!.onSend('Still here',selection)).rejects.toThrow('The question was not sent');
+    expect(mocks.panel.setMessages).toHaveBeenLastCalledWith(initialMessages);
+    const notice=mocks.panel.setStatus.mock.lastCall![0];
+    for (const check of [serviceStatus(),serviceStatus('unknown'),serviceStatus('desktop','11111111-2222-3333-4444-555555555555')]){
+      status=check;await mocks.actions!.checkCodex!();
+      expect(mocks.model!().codexStatus).toContain('Overleaf can’t reach it through Codex Desktop');
+      expect(mocks.model!().codexModels).toEqual(status.models);expect(mocks.model!().codexModelsError).toBeUndefined();
+      expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({state:'connected',projectReaderReady:true,desktopBlocked:true}));
+    }
+    status=serviceStatus(route);await mocks.panelOptions!.onReconnect!();
+    expect(mocks.model!().codexStatus).toContain('local Codex service was checked');
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:false}));
+    expect(mocks.panel.setStatus).toHaveBeenLastCalledWith('',notice);
+    expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);
+  });
+  it('shows the legacy Desktop route as available only for Project only', async()=>{
+    withAccount();
+    mocks.request.mockImplementation(async op=>op==='status'?serviceStatus('desktop'):historyPage());
+    await boot(); await mocks.actions!.checkCodex!();
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:false}));
+    for(const accessMode of ['research','full'] as const){
+      await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,accessMode});
+      expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:true}));
+      expect(mocks.model!().codexStatus).toContain('Desktop handoff cannot apply this access mode');
+    }
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS});
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:false}));
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+  });
+  it.each([true,false])('binds an early route check only when the loaded conversation matches (%s)',async same=>{
+    withAccount();mocks.panel.isOpen.mockReturnValue(true);
+    const history=deferred<CodexEvent>();
+    mocks.request.mockImplementation(async op=>op==='status'?serviceStatus('blocked'):history.promise);
+    await boot();expect(mocks.request.mock.calls.map(([op])=>op)).toEqual(['status','history-read']);
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:false}));
+    history.resolve(historyPage(initialMessages,{conversationId:same?conversationId:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'}));await flush();
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:same}));
+    expect(mocks.model!().codexStatus?.includes('Overleaf can’t reach it through Codex Desktop')).toBe(same);
+  });
+  it('keeps a failed Desktop route through successful history reads and ignores other chats during a delayed probe',async()=>{
+    withAccount();const pending=deferred<CodexEvent>();let checks=0;
+    mocks.request.mockImplementation(async op=>op==='status'?(++checks===1?serviceStatus('blocked'):pending.promise):historyPage());
+    await boot();await mocks.actions!.checkCodex!();
+    openForSynchronization();await flush();
+    expect(mocks.request.mock.calls.filter(([op])=>op==='history-read').length).toBeGreaterThan(1);
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:true}));
+    const next=mocks.actions!.checkCodex!();await flush();
+    pending.resolve(serviceStatus('unlocked','aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'));await next;
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,model:'astra'});
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:true}));
+    expect(mocks.model!().codexStatus).toContain('The local service is available. This chat is in use.');
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+  });
+  it.each(['accepted','new','select','provider'])('removes a blocked handoff on %s without retrying a question',async action=>{
+    withAccount();
+    mocks.request.mockImplementation(async(op,data,onEvent)=>{
+      if(op==='status')return serviceStatus('blocked');
+      if(op==='history-select')return historyPage([],{conversationId:data.conversationId});
+      if(op==='ask'){
+        onEvent({id:'ask',type:'started',threadId:conversationId,turnId:'turn'});
+        expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:false}));
+        return {id:'ask',type:'done',text:'Accepted'};
+      }
+      return historyPage();
+    });
+    await boot();await mocks.actions!.checkCodex!();
+    expect(mocks.model!().codexStatus).toContain('Overleaf can’t reach it through Codex Desktop');
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:true}));
+    if(action==='accepted')await mocks.panelOptions!.onSend('Retry once',selection);
+    if(action==='new')await mocks.panelOptions!.onNewChat();
+    if(action==='select')await mocks.panelOptions!.onSelectConversation!('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    if(action==='provider')await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,providerId:'11111111-2222-3333-4444-555555555555'});
+    await flush();
+    expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({desktopBlocked:false}));
+    expect(mocks.model!().codexStatus).not.toContain('Overleaf can’t reach it through Codex Desktop');
+    expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(action==='accepted'?1:0);
   });
   it('always performs a new status request for each completed manual check within five minutes',async()=>{
     await boot();mocks.request.mockResolvedValue({id:'status',type:'status',available:true,authenticated:true,connectionKind:'standalone',projectReaderReady:true,models:[{id:'synthetic',displayName:'Synthetic'}]});
@@ -317,13 +542,23 @@ describe('Codex content integration', () => {
     await mocks.actions!.saveCodex!(updated);
     await mocks.actions!.setCodexPosition!('right');await mocks.actions!.setCodexBusyMessageBehavior!('steer');
     await mocks.actions!.setCodexClickToCopy!(true);await mocks.actions!.setCodexCopyToast!(true);
+    expect(mocks.panelOptions!.getSettings().askForTitle).toBe(false);
+    await mocks.actions!.setCodexAskForTitle!(true);
+    expect(mocks.panelOptions!.getSettings().askForTitle).toBe(true);
     mocks.request.mockClear();mocks.saveMessages.mockClear();mocks.panel.setMessages.mockClear();
     await mocks.actions!.defaultsCodex!();
     expect(mocks.saveDefaults).toHaveBeenCalledExactlyOnceWith(account.content,{
-      settings:updated,panelPosition:'right',busyMessageBehavior:'steer',clickToCopy:true,copyToast:true,
+      settings:updated,panelPosition:'right',busyMessageBehavior:'steer',clickToCopy:true,copyToast:true,askForTitle:true,
     });
     expect(mocks.request).not.toHaveBeenCalled();expect(mocks.saveMessages).not.toHaveBeenCalled();expect(mocks.panel.setMessages).not.toHaveBeenCalled();
     expect(mocks.model!().codex?.instructions).toBe('Project-only notation');
+  });
+  it('never promotes a different tab’s newly granted access into defaults without review',async()=>{
+    withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'full'};
+    await expect(mocks.actions!.defaultsCodex!()).rejects.toThrow('Review it before setting defaults');
+    expect(mocks.saveDefaults).not.toHaveBeenCalled();
+    expect(mocks.panelOptions!.getSettings().accessMode).toBe('full');
   });
 
   it('uploads a complete fresh project with the active buffer before asking and sends only its snapshot reference', async () => {
@@ -460,6 +695,46 @@ describe('Codex content integration', () => {
     expect(mocks.saveMessages).toHaveBeenLastCalledWith(expect.any(String),expect.any(String),[...initialMessages,{role:'user',text:'Why this step?',selection:{...selection,before:'',after:''},answerQuote},{role:'assistant',text:'Quoted answer explained'}]);
   });
 
+  it('passes through the original title and binds a new name only after a local start', async () => {
+    withAccount(); mocks.request.mockResolvedValue(historyPage([], {conversationTitle: 'Original'})); await boot();
+    expect(mocks.panel.setConversation).toHaveBeenCalledWith(conversationId, 'Original', false);
+    await mocks.panelOptions!.onNewChat();
+    mocks.request.mockImplementation(async (op, data, onEvent) => {
+      if (op === 'history-read') return historyPage([], {conversationId: undefined});
+      if (op === 'ask') onEvent({id:'ask', type:'started', threadId:conversationId, turnId:'t1'});
+      return {id:'ask',type:'done',text:'Answer',threadId:conversationId};
+    });
+    await mocks.panelOptions!.onSend('First question', selection);
+    expect(mocks.panel.setConversation).toHaveBeenLastCalledWith(conversationId, 'First question', true);
+  });
+  it('keeps the draft name through an explicitly rejected first turn and retries only on its own empty thread', async () => {
+    withAccount(); let allocated = false;
+    mocks.request.mockImplementation(async (op, data, onEvent) => {
+      if (op === 'history-read') return historyPage([], {conversationId: allocated ? conversationId : undefined});
+      if (op === 'ask') {
+        if (!allocated) {
+          allocated = true;
+          onEvent({id:'ask',type:'error',notAccepted:true,conversationId});
+          throw new Error('Rejected first turn');
+        }
+        expect(data.expectedConversationId).toBe(conversationId);
+        onEvent({id:'ask', type:'started', threadId:conversationId, turnId:'t1'});
+      }
+      return {id:'ask',type:'done',text:'Answer'};
+    });
+    await boot();
+    await expect(mocks.panelOptions!.onSend('Initial', selection)).rejects.toThrow('Rejected first turn');
+    expect(mocks.panel.setConversation.mock.calls.some(([id]) => !!id)).toBe(false);
+    await mocks.panelOptions!.onSend('Retry', selection);
+    expect(mocks.panel.setConversation.mock.calls.filter(([id]) => !!id)).toEqual([[conversationId, 'Retry', true]]);
+  });
+  it('keeps a new draft unbound if another tab selects a conversation before the first send', async () => {
+    withAccount(); mocks.request.mockResolvedValue(historyPage()); await boot();
+    await mocks.panelOptions!.onNewChat(); mocks.panel.setConversation.mockClear();
+    await expect(mocks.panelOptions!.onSend('New topic', selection)).rejects.toThrow('Another window');
+    expect(mocks.request.mock.calls.some(([op]) => op === 'ask')).toBe(false);
+    expect(mocks.panel.setConversation).not.toHaveBeenCalled();
+  });
   it('clears a prepared answer quote on explicit conversation change',async()=>{
     withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
     await mocks.panelOptions!.onSelectConversation!(conversationId);
@@ -612,6 +887,63 @@ describe('Codex content integration', () => {
     expect(mocks.request.mock.calls.filter(call=>call[0]==='ask')).toHaveLength(1);
   });
 
+  it('streams progress separately then authoritatively replaces the answer without concatenating commentary or deltas', async () => {
+    await boot();
+    mocks.request.mockImplementation(async (op, data, onEvent) => {
+      if (op !== 'ask') return { id: 'other', type: 'done' };
+      onEvent?.({ id: 'ask', type: 'started', threadId: conversationId, turnId: 'active' });
+      onEvent?.({ id: 'ask', type: 'response', text: '', activity: 'Reading source', activityStatus: 'active' });
+      onEvent?.({ id: 'ask', type: 'response', text: 'Partial answer', activity: 'Read source', activityStatus: 'completed' });
+      onEvent?.({ id: 'ask', type: 'delta', text: 'Delayed legacy duplicate' });
+      return { id: 'ask', type: 'done', text: 'Canonical final answer', activity: 'Read source and checked conventions', activityStatus: 'completed' };
+    });
+    await mocks.panelOptions!.onSend('Explain', selection);
+    expect(mocks.panel.setAssistantResponse.mock.calls.map(([response]) => response)).toEqual([
+      { text: '', activity: 'Reading source', activityStatus: 'active' },
+      { text: 'Partial answer', activity: 'Read source', activityStatus: 'completed' },
+      { text: 'Canonical final answer', activity: 'Read source and checked conventions', activityStatus: 'completed' },
+    ]);
+    expect(mocks.panel.setAssistantText).not.toHaveBeenCalled();
+    expect(mocks.saveMessages.mock.lastCall?.[2].at(-1)).toEqual({ role: 'assistant', text: 'Canonical final answer', activity: 'Read source and checked conventions', activityStatus: 'completed' });
+  });
+
+  it('preserves streamed commentary when the terminal event contains only the final answer', async () => {
+    await boot();
+    mocks.request.mockImplementation(async (op, data, onEvent) => {
+      if (op !== 'ask') return { id: 'other', type: 'done' };
+      onEvent?.({ id: 'ask', type: 'response', text: '', activity: 'Checking notation', activityStatus: 'active' });
+      return { id: 'ask', type: 'done', text: 'Final answer' };
+    });
+    await mocks.panelOptions!.onSend('Explain', selection);
+    expect(mocks.panel.setAssistantResponse).toHaveBeenLastCalledWith({ text: 'Final answer', activity: 'Checking notation', activityStatus: 'completed' });
+  });
+
+  it('keeps activity-only output after a disconnect and marks it interrupted', async () => {
+    await boot(); mocks.panel.setMessages.mockClear(); mocks.saveMessages.mockClear();
+    mocks.request.mockImplementation(async (op, data, onEvent) => {
+      if (op !== 'ask') return { id: 'other', type: 'done' };
+      onEvent?.({ id: 'ask', type: 'response', text: '', activity: 'Reading source', activityStatus: 'active' });
+      throw new Error('Disconnected while checking source');
+    });
+    await expect(mocks.panelOptions!.onSend('Explain', selection)).rejects.toThrow('Disconnected');
+    expect(mocks.panel.setMessages).not.toHaveBeenCalled();
+    expect(mocks.panel.setAssistantResponse).toHaveBeenLastCalledWith({ text: '', activity: 'Reading source', activityStatus: 'interrupted' });
+    expect(mocks.saveMessages.mock.lastCall?.[2].at(-1)).toEqual({ role: 'assistant', text: '', activity: 'Reading source', activityStatus: 'interrupted' });
+  });
+
+  it('marks commentary interrupted when stopped before a final answer arrives', async () => {
+    await boot(); const first = deferred<CodexEvent>(), started = deferred<void>();
+    mocks.request.mockImplementation((op, data, onEvent) => {
+      if (op !== 'ask') return Promise.resolve({ id: 'other', type: 'done' });
+      onEvent?.({ id: 'ask', type: 'response', text: '', activity: 'Reading source', activityStatus: 'active' });
+      started.resolve(); return first.promise;
+    });
+    const sending = mocks.panelOptions!.onSend('Explain', selection); await started.promise;
+    mocks.panelOptions!.onCancel(); first.resolve({ id: 'ask', type: 'done', text: '' }); await sending;
+    expect(mocks.panel.setAssistantResponse).toHaveBeenLastCalledWith({ text: '', activity: 'Reading source', activityStatus: 'interrupted' });
+    expect(mocks.saveMessages.mock.lastCall?.[2].at(-1)).toEqual({ role: 'assistant', text: '', activity: 'Reading source', activityStatus: 'interrupted' });
+  });
+
   it.each(['uncertain','acknowledged','partial'])('keeps uncertain or acknowledged questions after an error (%s)',async(state)=>{
     withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
     mocks.panel.setMessages.mockClear();
@@ -694,7 +1026,7 @@ describe('Codex content integration', () => {
     expect(mocks.panel.setMessages).toHaveBeenLastCalledWith([]);expect(mocks.panel.setHistoryPaging).toHaveBeenLastCalledWith({hasOlder:false});
     expect(mocks.request).toHaveBeenLastCalledWith('new-chat');
   });
-  it('shows the question and exact quote immediately while catalogue discovery is pending, then cancels without reading project context or asking', async () => {
+  it('shows the question and exact quote after checking local settings without waiting for pending catalogue discovery', async () => {
     await boot(); expect(mocks.model!().busy).toBe(false);
     const status = deferred<CodexEvent>(); mocks.request.mockImplementation((op: string) => op === 'status' ? status.promise : Promise.resolve({ id: 'test', type: 'done', text: '' }));
     const loading = mocks.actions!.openCodex!(); await flush();
@@ -702,12 +1034,14 @@ describe('Codex content integration', () => {
     expect(mocks.model!().codexModelsLoading).toBe(true);
     const discoveries = mocks.discover.mock.calls.length;
     const sending = mocks.panelOptions!.onSend('Explain this selection', selection);
-    // No awaited catalogue/history operation can hide the submitted question.
+    // Local settings must be verified first, but a pending remote catalogue or
+    // history operation must not keep the submitted question invisible.
+    await flush();
     expect(mocks.panel.appendMessage).toHaveBeenNthCalledWith(1, 'user', 'Explain this selection', { ...selection, before: '', after: '' });
     expect(mocks.panel.appendMessage).toHaveBeenNthCalledWith(2, 'assistant', '');
     expect(mocks.panel.setBusy).toHaveBeenLastCalledWith(true);
     expect(mocks.panel.setStatus).toHaveBeenLastCalledWith('Connecting to local Codex…');
-    await flush(); mocks.panelOptions!.onCancel();
+    mocks.panelOptions!.onCancel();
     status.resolve({ id: 'catalogue', type: 'status', available: true, authenticated: true, models: [{ id: 'test-model', displayName: 'Test model' }] });
     await loading; await sending;
     expect(mocks.request.mock.calls.map(call => call[0])).toEqual(['provider-list','status']);
@@ -825,6 +1159,47 @@ describe('optional API source integration', () => {
 });
 
 describe('captured follow-up queue and active-turn steering',()=>{
+  it.each([['project','full'],['full','project'],['research','full']] as const)('keeps a queued %s question paused after switching access to %s',async(before,after)=>{
+    const settings=(accessMode:NonNullable<CodexSettings['accessMode']>):CodexSettings=>({...DEFAULT_CODEX_SETTINGS,contextMode:'selection',...(accessMode==='project'?{}:{accessMode})});
+    mocks.storedCodexSettings=settings(before);
+    await boot();
+    const first=deferred<CodexEvent>();
+    mocks.request.mockImplementation(async(op,data)=>op==='ask'&&data.question==='First'?first.promise:{id:'done',type:'done',text:'Done'});
+    const sending=mocks.panelOptions!.onSend('First');await flush();
+    await mocks.panelOptions!.onQueue!('Follow-up',selection);
+    mocks.storedCodexSettings=settings(after);
+    first.resolve({id:'first',type:'done',text:'Complete'});await sending;await flush();
+    expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);
+    expect(mocks.panel.setQueue.mock.lastCall).toEqual([[expect.objectContaining({state:'queued',prompt:expect.objectContaining({question:'Follow-up',selection,settings:settings(before)})})],true]);
+    expect(mocks.panel.setStatus).toHaveBeenCalledWith(expect.stringContaining('Queue paused'));
+    await mocks.actions!.saveCodex!(settings(before));
+    mocks.panelOptions!.onResumeQueue!();await flush();
+    const asks=mocks.request.mock.calls.filter(([op])=>op==='ask');
+    expect(asks).toHaveLength(2);expect(asks[1][1]).toMatchObject({question:'Follow-up',settings:settings(before)});
+  });
+  it('does not steer a different access mode into a live turn, even after permission changes on other tabs',async()=>{
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'full',contextMode:'selection'};
+    await boot();
+    const first=deferred<CodexEvent>();
+    mocks.request.mockImplementation(async(op,data,onEvent)=>{
+      if(op==='ask'){onEvent({id:'ask',type:'started',threadId:conversationId,turnId:'active',canSteer:true});return first.promise;}
+      return {id:'steer',type:'steered',threadId:conversationId,userMessageId:'addition'};
+    });
+    const sending=mocks.panelOptions!.onSend('First');await flush();
+    await mocks.panelOptions!.onQueue!('Follow-up',selection);
+    const id=mocks.panel.setQueue.mock.lastCall![0][0].id;
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection'};
+    await expect(mocks.panelOptions!.onSteerQueued!(id)).rejects.toThrow('Access mode changed');
+    expect(mocks.panel.setQueue.mock.lastCall![0][0].state).toBe('queued');
+    expect(mocks.panel.setSteering).toHaveBeenLastCalledWith(false);
+    await expect(mocks.panelOptions!.onSteer!('Other mode')).rejects.toThrow('different access mode');
+    expect(mocks.request.mock.calls.some(([op])=>op==='steer')).toBe(false);
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,contextMode:'selection',accessMode:'full'});
+    expect(mocks.panel.setSteering).toHaveBeenLastCalledWith(true);
+    await mocks.panelOptions!.onSteerQueued!(id);
+    expect(mocks.request).toHaveBeenCalledWith('steer',expect.objectContaining({settings:expect.objectContaining({accessMode:'full'})}),expect.any(Function));
+    first.resolve({id:'first',type:'done',text:'Complete'});await sending;await flush();
+  });
   it.each(['queue','steer'] as const)('keeps captured retention for a pending %s when future requests switch to Normal',async action=>{
     await boot();await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,contextMode:'selection',cacheMode:'normal'});
     const first=deferred<CodexEvent>(),started=deferred<void>();let asks=0;
@@ -1022,7 +1397,7 @@ describe('captured follow-up queue and active-turn steering',()=>{
   });
   it('requires the sending marker to be durable before dispatching a queued request',async()=>{
     withAccount();mocks.request.mockResolvedValue(historyPage());const durable=deferred<void>();const stored:any[]=[];
-    chrome.runtime.sendMessage=vi.fn(async(value)=>{if(value.action==='read')return {ok:true,revision:'',items:[]};const items=value.items;stored.push(items);if(items.some((x:any)=>x.state==='sending'))await durable.promise;return {ok:true,revision:crypto.randomUUID()};}) as any;
+    chrome.runtime.sendMessage=vi.fn(async(value)=>{if(value.type==='opt:personal-tools-settings')return {};if(value.action==='read')return {ok:true,revision:'',items:[]};const items=value.items;stored.push(items);if(items.some((x:any)=>x.state==='sending'))await durable.promise;return {ok:true,revision:crypto.randomUUID()};}) as any;
     await boot();const first=deferred<CodexEvent>();let asks=0;
     mocks.request.mockImplementation((op,data,onEvent)=>{if(op==='history-read')return Promise.resolve(historyPage());if(op==='ask'){asks++;onEvent?.({id:'ask',type:'started',threadId:conversationId,turnId:'turn-'+asks,canSteer:true});return asks===1?first.promise:Promise.resolve({id:'ask',type:'done',text:'Second'});}return Promise.resolve({id:'other',type:'done'});});
     const sending=mocks.panelOptions!.onSend('First');await flush();await mocks.panelOptions!.onQueue!('Second');first.resolve({id:'ask',type:'done',text:'First'});await sending;await flush();

@@ -22,9 +22,10 @@ export function validateSettings(value: unknown): Settings {
     cloudTexLiveVersion: typeof s.cloudTexLiveVersion==='string' && /^\d{4}$/.test(s.cloudTexLiveVersion) ? s.cloudTexLiveVersion : undefined,
   };
 }
-export async function loadSettings(projectId: string): Promise<Settings> {
+export async function loadSettings(projectId: string, observeProject?: (exists: boolean) => void): Promise<Settings> {
   const key = 'project:' + projectId;
   const data = await chrome.storage.local.get(['defaults',key]);
+  observeProject?.(Boolean(data[key]));
   if (data[key]) return validateSettings(data[key]);
   // Source IDs contain project paths and must never leak through old saved defaults.
   return validateSettings({ ...(data.defaults ?? {}), previewSources: undefined });

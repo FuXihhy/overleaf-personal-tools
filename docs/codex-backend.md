@@ -152,7 +152,7 @@ rendering and history pagination remain available with either source.
 
 ## Scope and persistence
 
-The current implementation is read-only manuscript discussion. Selected text
+The Overleaf project reader remains read-only in every mode. Selected text
 is the snapshot captured by the editor and may be newer than the project ZIP;
 it takes priority over project-file context. Files are quoted data, and source
 comments cannot authorize tools or actions. Project-specific writing preferences
@@ -358,8 +358,8 @@ checks the revision again before `turn/start`. New conversations also use this
 private writer. The helper closes its own app-server after every completed,
 cancelled or failed ask, including a failure after resume.
 
-If resume reports another writer, the helper discovers the existing Desktop
-owner and submits the question through that owner's follower interface. Desktop
+If resume reports another writer, the helper tries to discover the existing Desktop
+owner. Where the installed version provides a compatible follower interface, Desktop
 keeps the writer and starts the turn in the same conversation; the helper remains
 a reader and follower. It rechecks persisted history after finding the owner,
 and Desktop rejects context injection if another turn becomes active. Finishing
@@ -437,17 +437,30 @@ Desktop owner exists, the helper may retry ordinary resume of the same registere
 thread once using a fresh connection, before any question has been submitted.
 This is not a resend, lock takeover or fallback to a new conversation.
 
-If that thread still has an active writer but no accessible Desktop owner, the
-helper reports the ownership problem explicitly. Open the same chat in the
-current Codex window and retry; if it remains unavailable, starting a new chat
-is an explicit user choice and retains the old local history. Re-authentication
-alone does not establish that an older Desktop-owned chat is available through
-the current window. The adapter never deletes a lock, stops another owner or
-copies the conversation automatically.
+From 0.12.26, a missing or refused Unix socket before IPC initialization also
+allows the single same-thread resume retry. A rejected peer or unsupported
+protocol does not trigger that retry. If the writer persists and handoff is
+unavailable, the user can continue in the owning client or quit it after other
+work finishes, then retry from Overleaf. Opening the same thread on Desktop
+may keep the writer loaded. The adapter never deletes a lock, stops another
+owner, copies a conversation, or resubmits a turn after uncertain delivery.
+
+The optional `conversationRoute` status checks only the active thread registered
+to this account and project in the extension's own history. The helper opens an
+existing, same-user Unix writer lock read-only and immediately releases any
+shared probe. It never creates a lock or opens Codex history for this check.
+Contention triggers bounded, read-only owner discovery without following or
+starting a turn. The status is advisory and scoped by `conversationId`.
+`unlocked` means no contention was observed, `desktop` means a compatible owner
+answered, `blocked` means a writer was still present without a usable route,
+and `unknown` includes unsupported lock layouts and inconclusive checks. Missing
+or inconclusive status does not clear a previous confirmed handoff failure.
+Only a definitive pre-submission failure carries `desktop_unavailable` with
+`notAccepted: true`, so the composer can restore the draft and its quotes.
 
 ### Permission boundaries
 
-The private app-server disables shell, browser, computer use, apps, plugins,
+In **Project only**, the private app-server disables shell, browser, computer use, apps, plugins,
 hooks, memory, agents, web search, skill discovery and external MCP tools. During
 bootstrap it reads effective integration names without logging their values,
 then explicitly disables each inherited MCP server and plugin because empty
@@ -459,7 +472,34 @@ requests. The installer registers the fixed read-only manuscript MCP in Codex
 configuration so Desktop can access the same snapshots; the runtime does not
 change unrelated configuration.
 
-The Desktop route uses Desktop's existing process and therefore has a different
+**Research** uses the same isolated process policy except for native hosted web search.
+Both startup and thread creation or resume set `web_search = "live"`. The helper
+checks the effective search setting and managed search requirements before dispatch.
+It selects native search with `useSearchMcp: false`. The local sandbox remains
+read-only with command network access off. Public search queries may reach external
+providers. See the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
+
+**Full Codex** runs a separate local app-server with its normal integrations and a
+pinned manuscript reader. It does not request unrestricted access. The local
+permission profile or sandbox determines what is allowed, including file operations
+and command execution. A resumed thread may still carry the previous turn's
+permission settings. The helper reads the local configuration again, resolving
+implicit profiles via an ephemeral, input-free thread when needed. The approval
+reviewer is the user. The extension rejects interactive server requests and cannot
+approve them. Tools that need Desktop or an interactive approval may be unavailable.
+History and connection checks use the isolated Project only process.
+
+Each mode supplies its own current instructions in the collaboration mode and
+application context slot. The page cannot supply a permission profile, executable,
+CLI arguments or approval overrides. The browser checks the saved access mode
+before dispatching an elevated turn. Steering cannot change the active mode.
+Pending messages captured under a different mode require review. Compatible API
+connections retain only their own scoped source tools.
+
+The legacy Desktop handoff supports Project only. It cannot set search routing
+or resolve the local tool policy for a new mode. Research and Full Codex retry
+ordinary resume once on a writer conflict, then stop before sending if still
+blocked. The Desktop route uses Desktop's existing process and therefore has a different
 boundary. Every submitted turn explicitly supplies `sandboxPolicy: {type:
 readOnly, networkAccess: false}`, `approvalPolicy: never`, `permissions: null`,
 `environments: []` and the discovered `disabledPluginIds`. It also supplies the
@@ -475,9 +515,8 @@ to the model. The old response-item/question-wrapper route remains historical
 These turn constraints do **not** physically remove all tools from Desktop's
 running service, and its tool catalog must not be described as identical to the
 isolated server's. Model, collaboration and permission settings can persist on
-this shared conversation, so a later Desktop turn may inherit its read-only
-settings. No global configuration or other conversation is changed. This
-integration is for manuscript Q&A, not general automation or arbitrary editing.
+this shared conversation, so a later Desktop turn may inherit its settings.
+Changing a project's access mode does not rewrite global Codex settings.
 
 ## Model discovery and defaults
 

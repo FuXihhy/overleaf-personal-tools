@@ -1,3 +1,5 @@
+import type { CodexAccessMode } from '../codex/types';
+
 export type PanelLocale = 'en' | 'zh';
 
 const en = {
@@ -26,6 +28,13 @@ const en = {
   codexAPIModelInvalid: 'Use a model ID of up to 128 letters, numbers or . _ : / @ + -.',
   codexEffort: 'Reasoning effort',
   codexEffortDescription: 'Higher effort can take longer to answer.',
+  codexAccessMode: 'Access mode',
+  codexAccessProject: 'Project only',
+  codexAccessResearch: 'Research',
+  codexAccessFull: 'Full Codex',
+  codexAccessProjectDescription: 'Read only the supplied Overleaf context. Web search and local commands stay off.',
+  codexAccessResearchDescription: 'Search the web for papers and other public sources. Queries may go to search providers. Project files remain read-only.',
+  codexAccessFullDescription: 'Use only with trusted projects. Local Codex tools may edit files and run commands under your settings. The extension cannot approve requests for you.',
   codexDefaultEffort: 'Default',
   codexEffortNone: 'None',
   codexEffortMinimal: 'Minimal',
@@ -54,6 +63,8 @@ const en = {
   codexBusyMessageDescription: 'Queue new messages until the reply finishes, or use them to guide the current reply. If steering is unavailable, messages queue. Saved automatically.',
   codexBusyMessageQueue: 'Queue',
   codexBusyMessageSteer: 'Steer',
+  codexAskForTitle: 'Ask for a conversation name',
+  codexAskForTitleDescription: 'Prompt for a name when starting a new conversation. Press Esc to skip. Off by default.',
   codexClickToCopy: 'Click formulas to copy LaTeX',
   codexClickToCopyDescription: 'Copy a formula’s LaTeX with a single click. Off by default; saved automatically.',
   codexCopyToast: 'Show formula copied notice',
@@ -77,7 +88,8 @@ const en = {
   codexSyncProjectCache: 'Sync project cache',
   codexRetry: 'Retry connection',
   codexDefaults: 'Set as default',
-  codexDefaultsDescription: 'Changes save automatically for this project. Defaults apply to projects without their own settings; project instructions stay here.',
+  codexDefaultsDescription: 'Changes save automatically for this project. Defaults apply to projects without their own settings. Project instructions stay here.',
+  codexAccessDefaults: 'Defaults will also include the selected access mode.',
   codexSaveFailed: 'Could not save changes: {error}',
   codexSetup: 'Uses Codex signed in on this computer.',
   codexUnchecked: 'Codex connection has not been checked.',
@@ -194,6 +206,13 @@ const zh: Record<PanelMessageKey, string> = {
   codexAPIModelInvalid: '模型 ID 最长 128 个字符，可使用字母、数字及 . _ : / @ + -。',
   codexEffort: '推理深度',
   codexEffortDescription: '较高的推理深度可能需要更长时间。',
+  codexAccessMode: '访问模式',
+  codexAccessProject: '仅限项目',
+  codexAccessResearch: '联网研究',
+  codexAccessFull: '完整 Codex',
+  codexAccessProjectDescription: '只读取提供的 Overleaf 上下文，不联网搜索，不执行本机命令。',
+  codexAccessResearchDescription: '联网查阅论文等公开资料。搜索词可能会发送给搜索服务商，项目文件仍为只读。',
+  codexAccessFullDescription: '仅用于可信项目。本机 Codex 工具可能按你的权限设置修改文件、执行命令。扩展不会替你批准请求。',
   codexDefaultEffort: '默认',
   codexEffortNone: '无',
   codexEffortMinimal: '最低',
@@ -222,6 +241,8 @@ const zh: Record<PanelMessageKey, string> = {
   codexBusyMessageDescription: '选择等待当前回复结束后发送，或立即引导当前回复。不支持引导时会加入队列。自动保存。',
   codexBusyMessageQueue: '排队',
   codexBusyMessageSteer: '立即引导',
+  codexAskForTitle: '新建时提示命名',
+  codexAskForTitleDescription: '新建对话时弹出命名窗口，按 Esc 可跳过。默认关闭。',
   codexClickToCopy: '单击公式复制 LaTeX',
   codexClickToCopyDescription: '开启后，单击回答中的公式即可复制其 LaTeX。默认关闭，自动保存。',
   codexCopyToast: '显示公式复制提示',
@@ -245,7 +266,8 @@ const zh: Record<PanelMessageKey, string> = {
   codexSyncProjectCache: '同步项目缓存',
   codexRetry: '重试连接',
   codexDefaults: '设为默认',
-  codexDefaultsDescription: '修改自动保存到当前项目。默认配置用于尚未单独设置的项目；项目补充要求仅保留在本项目。',
+  codexDefaultsDescription: '修改自动保存到当前项目。默认配置适用于尚未单独设置的项目。项目补充要求仅保留在本项目。',
+  codexAccessDefaults: '默认配置也将包含所选访问模式。',
   codexSaveFailed: '无法保存修改：{error}',
   codexSetup: '使用本机已登录的 Codex。',
   codexUnchecked: '尚未检查 Codex 连接。',
@@ -336,6 +358,10 @@ const zh: Record<PanelMessageKey, string> = {
 };
 
 const messages: Record<PanelLocale, Record<PanelMessageKey, string>> = { en, zh };
+
+export function codexAccessLabel(locale: PanelLocale, mode: CodexAccessMode): string {
+  return panelText(locale,mode==='full'?'codexAccessFull':mode==='research'?'codexAccessResearch':'codexAccessProject');
+}
 
 /** Substitutions are rendered as text, never as HTML. */
 export function panelText(locale: PanelLocale, key: PanelMessageKey, params: Record<string, string | number> = {}): string {

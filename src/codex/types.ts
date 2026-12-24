@@ -1,5 +1,8 @@
 export interface APIProfile { id: string; name: string; baseUrl: string; model: string; hasKey: boolean }
+export type CodexAccessMode = 'project' | 'research' | 'full';
 export interface CodexSettings {
+  /** Omitted for Project only, legacy settings and external API connections. */
+  accessMode?: CodexAccessMode;
   /** Unset legacy project settings use on-demand for new snapshots only. */
   cacheMode?: 'normal' | 'on-demand' | 'persistent';
   providerId?: string;
@@ -24,7 +27,13 @@ export interface CodexSelection {
   after: string;
 }
 export interface CodexAnswerQuote { text: string; messageId?: string }
-export interface CodexMessage { role: 'user' | 'assistant'; text: string; selection?: CodexSelection; answerQuote?: CodexAnswerQuote; messageId?: string }
+export type CodexActivityStatus = 'active' | 'completed' | 'interrupted';
+export interface CodexMessage {
+  role: 'user' | 'assistant'; text: string; selection?: CodexSelection; answerQuote?: CodexAnswerQuote; messageId?: string;
+  /** Already user-visible commentary/progress, kept separate from the answer. */
+  activity?: string;
+  activityStatus?: CodexActivityStatus;
+}
 export interface CodexModel { id: string; displayName: string; efforts?: string[] }
 export interface CodexConversation { id: string; title: string; updatedAt: number; createdAt?: number; current?: boolean; messageCount?: number }
 export interface CodexSourceManifestEntry { path: string; bytes: number; sha256: string }
@@ -64,8 +73,10 @@ export interface CodexRequest {
 }
 export interface CodexEvent {
   id: string;
-  type: 'profiles' | 'status' | 'started' | 'steered' | 'delta' | 'done' | 'error' | 'history' | 'source';
+  type: 'profiles' | 'status' | 'started' | 'steered' | 'delta' | 'response' | 'done' | 'error' | 'history' | 'source';
   text?: string;
+  activity?: string;
+  activityStatus?: CodexActivityStatus;
   message?: string;
   threadId?: string;
   turnId?: string;
@@ -78,11 +89,13 @@ export interface CodexEvent {
   retryable?: boolean;
   diagnostic?: string;
   connectionKind?: 'standalone';
+  conversationRoute?: 'blocked' | 'unlocked' | 'desktop' | 'unknown';
   projectReaderReady?: boolean;
   readerError?: string;
   models?: CodexModel[];
   profiles?: APIProfile[];
   conversations?: CodexConversation[];
+  conversationTitle?: string;
   conversationId?: string;
   activeConversationId?: string;
   messages?: CodexMessage[];
@@ -99,6 +112,10 @@ export interface CodexEvent {
   cacheInfo?: CodexCacheInfo;
 }
 export const DEFAULT_CODEX_SETTINGS: CodexSettings = { enabled: true, model: '', effort: '', instructions: '', contextMode: 'project' };
+export function codexAccessMode(settings?: Pick<CodexSettings, 'accessMode' | 'providerId'>): CodexAccessMode {
+  return settings?.providerId === undefined && (settings?.accessMode === 'research' || settings?.accessMode === 'full')
+    ? settings.accessMode : 'project';
+}
 export function codexCacheMode(settings?: Pick<CodexSettings, 'contextMode' | 'cacheMode'>): 'normal' | 'on-demand' | 'persistent' {
   return settings?.contextMode === 'selection' ? 'normal' : settings?.cacheMode === 'persistent' ? 'persistent' : 'on-demand';
 }
@@ -115,6 +132,7 @@ export const isCodexSnapshotId = (value: unknown): value is string => typeof val
 export function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
+export const isCodexActivityStatus = (value: unknown): value is CodexActivityStatus => value === 'active' || value === 'completed' || value === 'interrupted';
 export function sourcePath(value: unknown, empty = false): value is string {
   return typeof value === 'string' && (empty && value === '' || value.length > 0 && value.length <= 512
     && !value.startsWith('/') && !/^[a-z]:/i.test(value) && !/[\\\u0000-\u001f\u007f]/.test(value)
@@ -128,12 +146,13 @@ export function validateCodexSettings(value: unknown): CodexSettings {
     if (typeof value === 'number' && Number.isInteger(value) && value >= limits.min && value <= limits.max) budget[key] = value;
   }
   return {
+    ...(s.providerId === undefined && (s.accessMode === 'research' || s.accessMode === 'full') ? {accessMode: s.accessMode} : {}),
     ...(['normal','on-demand','persistent'].includes(String(s.cacheMode)) ? {cacheMode: (s.contextMode === 'selection' ? 'normal' : s.cacheMode === 'persistent' ? 'persistent' : 'on-demand') as CodexSettings['cacheMode']} : {}),
     ...(conversationId(s.providerId) ? { providerId: s.providerId } : {}),
     ...(conversationId(s.providerId) && typeof s.apiModel === 'string' && /^[A-Za-z0-9._:/@+\-]{1,128}$/.test(s.apiModel) ? { apiModel: s.apiModel } : {}),
     ...budget,
     enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
-    model: typeof s.model === 'string' && /^[\w.:-]{0,128}$/.test(s.model) ? s.model : '',
+    model: typeof s.model === 'string' && /^[A-Za-z0-9._:/-]{0,120}$/.test(s.model) ? s.model : '',
     effort: typeof s.effort === 'string' && ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(s.effort) ? s.effort : '',
     instructions: typeof s.instructions === 'string' ? s.instructions.slice(0, 8000) : '',
     contextMode: s.contextMode === 'selection' ? 'selection' : 'project',
@@ -212,12 +231,15 @@ export function validCodexRequest(value: unknown): value is CodexRequest {
   if (r.answerQuote !== undefined && !isCodexAnswerQuote(r.answerQuote)) return false;
   // Leave room for a maximum escaped question inside one native history page.
   if (codexQuotationBytes(r.selection as CodexSelection | undefined, r.answerQuote as CodexAnswerQuote | undefined) > 560_000) return false;
+  const settings = record(r.settings);
+  if ((r.providerId !== undefined || settings?.providerId !== undefined) && settings?.accessMode !== undefined) return false;
   if (Object.keys(API_BUDGET_LIMITS).some(key => record(r.settings)?.[key] !== undefined)
     && (!conversationId(r.providerId) || record(r.settings)?.providerId !== r.providerId)) return false;
-  if (r.settings !== undefined && JSON.stringify(validateCodexSettings(r.settings)) !== JSON.stringify(r.settings)) {
+  if (r.settings !== undefined) {
     // Compare values rather than key order when validating an untrusted request.
-    const s = record(r.settings); const clean = validateCodexSettings(s);
-    if (!s || Object.keys(s).length !== Object.keys(clean).length || Object.entries(clean).some(([key,v]) => s[key] !== v)) return false;
+    const clean = validateCodexSettings(settings);
+    if (settings?.accessMode === 'project') clean.accessMode = 'project';
+    if (!settings || Object.keys(settings).length !== Object.keys(clean).length || Object.entries(clean).some(([key,v]) => settings[key] !== v)) return false;
   }
   if (r.files !== undefined) {
     if (!Array.isArray(r.files) || r.files.length > 64) return false;
@@ -234,9 +256,14 @@ export function validCodexRequest(value: unknown): value is CodexRequest {
 }
 export function parseCodexEvent(value: unknown): CodexEvent | undefined {
   const r = record(value);
-  if (!r || typeof r.id !== 'string' || !/^[\w-]{1,100}$/.test(r.id) || !['profiles','status','started','steered','delta','done','error','history','source'].includes(String(r.type))) return;
+  if (!r || typeof r.id !== 'string' || !/^[\w-]{1,100}$/.test(r.id) || !['profiles','status','started','steered','delta','response','done','error','history','source'].includes(String(r.type))) return;
   const event: CodexEvent = { id: r.id, type: r.type as CodexEvent['type'] };
   if(r.connectionKind!==undefined){if(r.type!=='status'||r.connectionKind!=='standalone')return;event.connectionKind='standalone';}
+  if (r.conversationRoute !== undefined) {
+    if (r.type !== 'status' || r.connectionKind !== 'standalone' || !conversationId(r.conversationId)
+        || !['blocked', 'unlocked', 'desktop', 'unknown'].includes(r.conversationRoute as string)) return;
+    event.conversationRoute = r.conversationRoute as CodexEvent['conversationRoute'];
+  }
   if(r.projectReaderReady!==undefined){if(r.type!=='status'||typeof r.projectReaderReady!=='boolean')return;event.projectReaderReady=r.projectReaderReady;}
   if(r.readerError!==undefined){if(r.type!=='status'||typeof r.readerError!=='string'||r.readerError.length>4000)return;event.readerError=r.readerError;}
   if (r.cacheInfo !== undefined) {
@@ -270,9 +297,25 @@ export function parseCodexEvent(value: unknown): CodexEvent | undefined {
   for (const key of ['text','message','threadId','turnId','userMessageId','diagnostic','errorCode'] as const) {
     if (r[key] !== undefined) { if (typeof r[key] !== 'string' || r[key].length > (key === 'text' ? 500_000 : 4000)) return; event[key] = r[key]; }
   }
+  if (r.activity !== undefined) {
+    if (!['response','done'].includes(event.type) || typeof r.activity !== 'string' || r.activity.length > 500_000) return;
+    event.activity = r.activity;
+  }
+  if (r.activityStatus !== undefined) {
+    if (!['response','done'].includes(event.type) || !isCodexActivityStatus(r.activityStatus)) return;
+    event.activityStatus = r.activityStatus;
+  }
+  // A response replaces both visible channels. Incomplete snapshots must never
+  // erase a previously received answer or accidentally append commentary to it.
+  if (event.type === 'response' && (event.text === undefined || event.activity === undefined || event.activityStatus === undefined)) return;
+  if ((event.text?.length ?? 0) + (event.activity?.length ?? 0) > 900_000) return;
   for (const key of ['available','authenticated','canSteer','retryable'] as const) if (r[key] !== undefined) { if (typeof r[key] !== 'boolean') return; event[key] = r[key]; }
   for (const key of ['conversationId', 'activeConversationId'] as const) if (r[key] !== undefined && r[key] !== null) {
     if (!conversationId(r[key])) return; event[key] = r[key];
+  }
+  if (r.conversationTitle !== undefined) {
+    if (event.type !== 'history' || !event.conversationId || typeof r.conversationTitle !== 'string' || r.conversationTitle.length > 300) return;
+    event.conversationTitle = r.conversationTitle;
   }
   if (r.nextCursor !== undefined && r.nextCursor !== null) {
     if (typeof r.nextCursor !== 'string' || !r.nextCursor.length || r.nextCursor.length > 4096) return;
@@ -298,11 +341,15 @@ export function parseCodexEvent(value: unknown): CodexEvent | undefined {
       if (!m || !['user','assistant'].includes(String(m.role)) || typeof m.text !== 'string' || m.text.length > 500_000) return;
       if (m.selection !== undefined && (m.role !== 'user' || !isCodexSelection(m.selection))) return;
       if (m.answerQuote !== undefined && (m.role !== 'user' || !isCodexAnswerQuote(m.answerQuote))) return;
+      if (m.activity !== undefined && (m.role !== 'assistant' || typeof m.activity !== 'string' || m.activity.length > 500_000)) return;
+      if (m.activityStatus !== undefined && (m.role !== 'assistant' || !isCodexActivityStatus(m.activityStatus))) return;
       const message: CodexMessage = { role: m.role as CodexMessage['role'], text: m.text };
       if(m.messageId!==undefined){if(typeof m.messageId!=='string' || !/^[\w.:-]{1,300}$/.test(m.messageId))return;message.messageId=m.messageId;}
       if (m.selection !== undefined) message.selection = m.selection as unknown as CodexSelection;
       if (m.answerQuote !== undefined) message.answerQuote = { ...(m.answerQuote as unknown as CodexAnswerQuote) };
-      length += message.text.length + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0); if (length > 900_000) return;
+      if (m.activity !== undefined) message.activity = m.activity as string;
+      if (m.activityStatus !== undefined) message.activityStatus = m.activityStatus as CodexActivityStatus;
+      length += message.text.length + (message.activity?.length ?? 0) + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0); if (length > 900_000) return;
       event.messages.push(message);
     }
   }

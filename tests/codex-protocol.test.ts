@@ -1,16 +1,77 @@
 import { describe, expect, it } from 'vitest';
-import { API_BUDGET_LIMITS, DEFAULT_CODEX_SETTINGS, codexCacheMode, isCodexAnswerQuote, isCodexSelection, parseCodexEvent, validCodexRequest, validateCodexSettings } from '../src/codex/types';
+import { API_BUDGET_LIMITS, DEFAULT_CODEX_SETTINGS, codexAccessMode, codexCacheMode, isCodexAnswerQuote, isCodexSelection, parseCodexEvent, validCodexRequest, validateCodexSettings } from '../src/codex/types';
 
 const projectId = '0123456789abcdef01234567';
 const selection = { path: 'chapter/notes.tex', text: 'x=0', from: 12, to: 15, startLine: 2, endLine: 2, before: 'Assume ', after: '.' };
 const ask = () => ({ version: 1, id: 'request-1', op: 'ask', projectId, question: 'Why does this vanish?', selection: { ...selection }, settings: { ...DEFAULT_CODEX_SETTINGS }, files: [{ path: 'chapter/notes.tex', content: 'Assume x=0.' }] });
 
 describe('Codex messages crossing extension/native boundaries', () => {
+  it('defaults to project-only and limits access modes to Codex turns', () => {
+    expect(codexAccessMode()).toBe('project');
+    expect(validateCodexSettings(DEFAULT_CODEX_SETTINGS)).toEqual(DEFAULT_CODEX_SETTINGS);
+    const providerId='11111111-2222-3333-4444-555555555555';
+    for(const accessMode of ['project','research','full'] as const){
+      const settings={...DEFAULT_CODEX_SETTINGS,accessMode};
+      const clean=validateCodexSettings(settings);
+      expect(codexAccessMode(clean)).toBe(accessMode);
+      expect(clean).toEqual(accessMode==='project'? DEFAULT_CODEX_SETTINGS : settings);
+      expect(validCodexRequest({...ask(),settings})).toBe(true);
+      expect(validCodexRequest({...ask(),settings:clean})).toBe(true);
+      expect(validCodexRequest({...ask(),op:'steer',settings:clean,expectedConversationId:providerId,expectedTurnId:'turn-1'})).toBe(true);
+      expect(codexAccessMode({...settings,providerId})).toBe('project');
+      expect(validateCodexSettings({...settings,providerId})).not.toHaveProperty('accessMode');
+      expect(validCodexRequest({...ask(),providerId,settings})).toBe(false);
+      expect(validCodexRequest({...ask(),providerId,settings:{...settings,providerId}})).toBe(false);
+      expect(validCodexRequest({...ask(),settings:{...settings,providerId}})).toBe(false);
+    }
+    for(const accessMode of ['FULL',' full','unrestricted','',true,1,null,['full'],{}]){
+      const settings={...DEFAULT_CODEX_SETTINGS,accessMode};
+      expect(validateCodexSettings(settings)).toEqual(DEFAULT_CODEX_SETTINGS);
+      expect(validCodexRequest({...ask(),settings})).toBe(false);
+    }
+    expect(validateCodexSettings({...DEFAULT_CODEX_SETTINGS,providerId:'invalid',accessMode:'full'})).not.toHaveProperty('accessMode');
+  });
+  it('keeps authoritative response snapshots and completed commentary separate from final answer text', () => {
+    const response = { id: 'ask', type: 'response', text: '', activity: 'Checking the manuscript.', activityStatus: 'active', turnId: 'turn-1' };
+    expect(parseCodexEvent({ ...response, reasoning_content: 'Private reasoning must not pass through' })).toEqual(response);
+    expect(parseCodexEvent({ ...response, type: 'done', text: 'The final answer.', activityStatus: 'completed' })).toEqual({ ...response, type: 'done', text: 'The final answer.', activityStatus: 'completed' });
+    expect(parseCodexEvent({ id: 'legacy', type: 'delta', text: 'API response' })).toEqual({ id: 'legacy', type: 'delta', text: 'API response' });
+    for (const change of [{ text: undefined }, { activity: undefined }, { activityStatus: undefined }, { activity: 1 }, { activityStatus: 'done' }, { activity: 'x'.repeat(500_001) }, { type: 'delta' }]) {
+      expect(parseCodexEvent({ ...response, ...change })).toBeUndefined();
+    }
+    expect(parseCodexEvent({ ...response, text: 'x'.repeat(500_000), activity: 'x'.repeat(400_001) })).toBeUndefined();
+  });
+  it('accepts an optional original title only on a history page for a particular conversation', () => {
+    const page = { id: 'read', type: 'history', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', messages: [] };
+    expect(parseCodexEvent(page)).toBeDefined();
+    expect(parseCodexEvent({ ...page, conversationTitle: 'Notes' })?.conversationTitle).toBe('Notes');
+    for (const change of [{ type: 'done' }, { conversationId: null }, { conversationTitle: 42 }, { conversationTitle: 'x'.repeat(301) }]) {
+      expect(parseCodexEvent({ ...page, conversationTitle: 'Notes', ...change })).toBeUndefined();
+    }
+  });
+  it('preserves assistant activity in native history and validates its role, state, and total budget', () => {
+    const message = { role: 'assistant', text: 'Final answer', activity: 'Reviewed the source', activityStatus: 'completed', messageId: 'assistant-1' };
+    expect(parseCodexEvent({ id: 'read', type: 'history', messages: [message] })?.messages).toEqual([message]);
+    for (const change of [{ role: 'user' }, { activity: false }, { activityStatus: 'unknown' }, { activity: 'x'.repeat(500_001) }]) {
+      expect(parseCodexEvent({ id: 'read', type: 'history', messages: [{ ...message, ...change }] })).toBeUndefined();
+    }
+    expect(parseCodexEvent({ id: 'read', type: 'history', messages: [{ ...message, text: 'x'.repeat(450_000), activity: 'x'.repeat(450_001) }] })).toBeUndefined();
+  });
   it('accepts status evidence for the independent service and separately verified project reader',()=>{
     const status={id:'status',type:'status',available:true,authenticated:true,connectionKind:'standalone',projectReaderReady:false,readerError:'Missing manuscript tools'};
     expect(parseCodexEvent(status)).toEqual(status);
     expect(parseCodexEvent({id:'status',type:'status',available:true})).not.toHaveProperty('projectReaderReady');
     for(const change of [{connectionKind:'desktop'},{connectionKind:true},{projectReaderReady:'yes'},{readerError:5},{readerError:'x'.repeat(4001)},{type:'done'}])expect(parseCodexEvent({...status,...change})).toBeUndefined();
+  });
+  it('requires a scoped standalone status for Desktop route evidence and keeps definitive rejection metadata',()=>{
+    const conversationId='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const status={id:'s',type:'status',connectionKind:'standalone',conversationId,conversationRoute:'blocked'};
+    for (const conversationRoute of ['blocked','desktop','unlocked','unknown'])
+      expect(parseCodexEvent({...status,conversationRoute})).toEqual({...status,conversationRoute});
+    for (const update of [{conversationId:null},{conversationId:'other'},{connectionKind:undefined},{conversationRoute:'no'},{conversationRoute:['desktop']},{type:'history'}])
+      expect(parseCodexEvent({...status,...update})).toBeUndefined();
+    const refusal={id:'a',type:'error',errorCode:'desktop_unavailable',conversationId,notAccepted:true};
+    expect(parseCodexEvent(refusal)).toEqual(refusal);
   });
   it('defaults new project source to on-demand while preserving legacy settings and selection scope',()=>{
     expect(codexCacheMode(DEFAULT_CODEX_SETTINGS)).toBe('on-demand');
@@ -216,6 +277,15 @@ describe('Codex messages crossing extension/native boundaries', () => {
     const reversed = Object.fromEntries(Object.entries(DEFAULT_CODEX_SETTINGS).reverse());
     expect(validCodexRequest({ ...ask(), settings: reversed })).toBe(true);
     expect(validCodexRequest({ ...ask(), settings: { ...DEFAULT_CODEX_SETTINGS, shell: true } })).toBe(false);
+  });
+
+  it('preserves native-supported model identifiers instead of converting slash IDs to Follow Codex',()=>{
+    for(const model of ['gpt-6-astra','vendor/model','model:variant','a'.repeat(120)]){
+      const settings={...DEFAULT_CODEX_SETTINGS,model,effort:'ultra'};
+      expect(validateCodexSettings(settings)).toEqual(settings);
+      expect(validCodexRequest({...ask(),settings})).toBe(true);
+    }
+    expect(validCodexRequest({...ask(),settings:{...DEFAULT_CODEX_SETTINGS,model:'a'.repeat(121)}})).toBe(false);
   });
 
   it('bounds native output and discards fields not intended for the page', () => {

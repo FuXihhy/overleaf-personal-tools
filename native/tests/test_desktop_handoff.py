@@ -210,19 +210,26 @@ class DesktopHandoffTests(unittest.TestCase):
         self.assertEqual(page['messages'][-2]['answerQuote'], quote)
         self.assertEqual(page['messages'][-1]['text'], done['text'])
 
-    def test_explicit_model_and_effort_override_desktop_defaults(self):
-        settings = dict(request()['settings'], model='chosen-model', effort='low')
+    def test_explicit_astra_ultra_override_lower_desktop_defaults(self):
+        self.ipc.settings = {'model': 'test-desktop-model', 'reasoningEffort': 'low'}
+        settings = dict(request()['settings'], model='gpt-6.2-astra', effort='ultra')
         self.ask(settings=settings)
         self.messages.wait('done')
-        params = next(value[0] for method, value in self.ipc.calls if method == 'start')
-        self.assertEqual(params['collaborationMode']['settings']['model'], 'chosen-model')
-        self.assertEqual(params['collaborationMode']['settings']['reasoning_effort'], 'low')
+        starts = [value for method, value in self.ipc.calls if method == 'start']
+        self.assertEqual(len(starts), 1)
+        params, context = starts[0]
+        self.assertEqual(params['collaborationMode']['settings']['model'], 'gpt-6.2-astra')
+        self.assertEqual(params['collaborationMode']['settings']['reasoning_effort'], 'ultra')
+        self.assertFalse(context['inheritThreadSettings'])
+        self.assert_owner_retained()
 
     def test_unknown_delivery_is_never_replayed_or_interrupted(self):
         self.ipc.fail_start = host.DesktopIPCError('timeout after dispatch', outcome_unknown=True)
         self.ask()
         error = self.messages.wait('error')
         self.assertIn('not sent again', error['message'])
+        self.assertNotIn('notAccepted', error)
+        self.assertNotIn('errorCode', error)
         self.assertEqual(sum(method == 'start' for method, _ in self.ipc.calls), 1)
         self.assertFalse(any(method == 'interrupt' for method, _ in self.ipc.calls))
         self.assertFalse(any(value['type'] == 'started' for value in self.messages.values))
@@ -246,9 +253,57 @@ class DesktopHandoffTests(unittest.TestCase):
     def test_unavailable_or_unsupported_desktop_does_not_steal_writer(self):
         self.factory.side_effect = host.DesktopIPCError('Desktop protocol unsupported')
         self.ask()
-        self.assertIn('Could not connect', self.messages.wait('error')['message'])
+        error = self.messages.wait('error')
+        self.assertIn('Could not connect', error['message'])
+        self.assertTrue(error['notAccepted'])
+        self.assertEqual(error['errorCode'], 'desktop_unavailable')
         self.assert_owner_retained()
         self.assertIsNone(self.native.server)
+
+    def test_refused_socket_with_writer_still_held_is_an_unsent_question(self):
+        self.factory.side_effect = host.DesktopUnavailable('refused')
+        self.ask()
+        error = self.messages.wait('error')
+        self.assertTrue(error['notAccepted'])
+        self.assertEqual(error['errorCode'], 'desktop_unavailable')
+        self.assertEqual(error['conversationId'], THREAD)
+        self.assertEqual(self.methods().count('thread/resume'), 2)
+        self.assertEqual(self.factory.call_count, 1)
+        self.assertNotIn('thread/start', self.methods())
+        self.assertNotIn('turn/start', self.methods())
+        self.assertNotIn('turn/interrupt', self.methods())
+        self.assertEqual(len(self.store.page(request())['messages']), 2)
+        self.assertEqual(self.world.owner, 'desktop')
+
+    def test_refused_socket_then_release_continues_same_history_once(self):
+        def refused():
+            self.world.owner = None
+            raise host.DesktopUnavailable('refused')
+        self.factory.side_effect = refused
+        self.ask()
+        self.assertEqual(self.messages.wait('done')['threadId'], THREAD)
+        self.assertEqual(self.methods().count('thread/resume'), 2)
+        self.assertEqual(self.methods().count('turn/start'), 1)
+        self.assertNotIn('thread/start', self.methods())
+        self.assertEqual(self.world.contexts[0][0]['id'], 'desktop-existing')
+
+    def test_new_local_writer_error_is_also_handled_without_submission(self):
+        factory = self.native.server_factory
+        def server_with_local_writer(cwd):
+            server = factory(cwd)
+            rpc = server.request
+            def call(method, params, timeout=None):
+                if method == 'thread/resume':
+                    raise host.HostError('Thread already has a live local writer')
+                return rpc(method, params, timeout)
+            server.request = call
+            return server
+        self.native.server_factory = server_with_local_writer
+        self.factory.side_effect = host.DesktopUnavailable('no listener')
+        self.ask()
+        self.assertEqual(self.messages.wait('error')['errorCode'], 'desktop_unavailable')
+        self.factory.assert_called_once()
+        self.assertNotIn('turn/start', self.methods())
 
     def test_desktop_steer_appends_two_messages_without_replacing_original(self):
         self.ipc.finished = False; self.ask()
@@ -424,7 +479,7 @@ class DesktopHandoffTests(unittest.TestCase):
         self.messages.wait('started')
         self.assertTrue(processed.wait(2), self.messages.values)
         self.assertFalse(any(value['type'] == 'done' for value in self.messages.values))
-        deltas = [value['text'] for value in self.messages.values if value['type'] == 'delta']
+        deltas = [value['text'] for value in self.messages.values if value['type'] == 'response']
         self.assertEqual(deltas, ['Streaming answer.'])
         self.complete_durable_turn('Streaming answer. Complete.')
         done = self.messages.wait('done')
@@ -452,7 +507,7 @@ class DesktopHandoffTests(unittest.TestCase):
         self.ipc.finished = False
         self.owner_snapshot('inProgress', text='Partial answer.')
         self.ask()
-        self.assertEqual(self.messages.wait('delta')['text'], 'Partial answer.')
+        self.assertEqual(self.messages.wait('response')['text'], 'Partial answer.')
         self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel', 'projectId': request()['projectId']})
         self.messages.wait('done', 'stop')
         done = self.messages.wait('done')
@@ -466,7 +521,7 @@ class DesktopHandoffTests(unittest.TestCase):
         self.ipc.finished = False
         self.owner_snapshot('inProgress', text='A longer unfinished answer.')
         self.ask()
-        self.messages.wait('delta')
+        self.messages.wait('response')
         self.world.turns[-1]['status'] = 'completed'
         self.world.turns[-1]['items'][1]['text'] = 'Final.'
         self.owner_snapshot('interrupted', revision=2)
@@ -480,7 +535,7 @@ class DesktopHandoffTests(unittest.TestCase):
         self.ipc.finished = False
         self.owner_snapshot('inProgress', text='Delivered partial.')
         self.ask()
-        self.messages.wait('delta')
+        self.messages.wait('response')
         self.owner_snapshot('inProgress', revision=2)
         self.owner_snapshot('interrupted', revision=3)
         done = self.messages.wait('done')
@@ -493,7 +548,7 @@ class DesktopHandoffTests(unittest.TestCase):
         self.ipc.finished = False
         self.owner_snapshot('inProgress', text='Discarded draft.')
         self.ask()
-        self.messages.wait('delta')
+        self.messages.wait('response')
         self.world.turns[-1]['status'] = 'completed'
         self.world.turns[-1]['items'][1]['text'] = ''
         self.owner_snapshot('interrupted', revision=2)
@@ -514,6 +569,51 @@ class DesktopHandoffTests(unittest.TestCase):
         self.assertEqual(sum(method == 'start' for method, _ in self.ipc.calls), 1)
         self.assertEqual(self.world.turns[-1]['status'], 'interrupted')
         self.assert_owner_retained()
+
+    def test_visible_commentary_stream_collapses_before_final_and_survives_history(self):
+        self.ipc.finished = False
+        self.ipc.events.put({'type': 'snapshot', 'revision': 1, 'conversationState': {
+            'id': THREAD, 'turns': [{'turnId': TURN, 'status': 'inProgress', 'items': [
+                {'type': 'reasoning', 'text': 'Private chain'},
+                {'type': 'agentMessage', 'id': 'c', 'phase': 'commentary', 'text': 'Checking the manuscript.'},
+                {'type': 'agentMessage', 'id': 'async', 'phase': 'commentary', 'delivery': 'async', 'text': 'Unrelated notice'}]}]}})
+        self.ask()
+        progress = self.messages.wait('response')
+        self.assertEqual((progress['text'], progress['activity'], progress['activityStatus']),
+                         ('', 'Checking the manuscript.', 'active'))
+        self.complete_durable_turn('Final answer.')
+        done = self.messages.wait('done')
+        self.assertEqual((done['text'], done['activity'], done['activityStatus']),
+                         ('Final answer.', 'Checking the manuscript.', 'completed'))
+        self.assertFalse(any(value['type'] == 'delta' for value in self.messages.values))
+        self.assertNotIn('Private chain', json.dumps(self.messages.values))
+        self.assertNotIn('Unrelated notice', json.dumps(self.messages.values))
+        self.native.handle(history(id='after-process'))
+        saved = self.messages.wait('history', 'after-process')['messages'][-1]
+        self.assertEqual((saved['text'], saved['activity']), ('Final answer.', 'Checking the manuscript.'))
+        self.assert_owner_retained()
+
+    def test_commentary_only_stop_is_saved_without_inventing_a_final_answer(self):
+        self.ipc.finished = False
+        self.ipc.events.put({'type': 'snapshot', 'revision': 1, 'conversationState': {
+            'id': THREAD, 'turns': [{'turnId': TURN, 'status': 'inProgress', 'items': [
+                {'type': 'agentMessage', 'id': 'c', 'phase': 'commentary', 'text': 'Checking.'}]}]}})
+        self.ask(); self.messages.wait('response')
+        self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel', 'projectId': request()['projectId']})
+        self.messages.wait('done', 'stop'); done = self.messages.wait('done')
+        self.assertEqual((done['text'], done['activity'], done['activityStatus']), ('', 'Checking.', 'interrupted'))
+        self.assertEqual(self.store.page(request())['messages'][-1]['activityStatus'], 'interrupted')
+        self.assert_owner_retained()
+
+    def test_nonprefix_final_correction_is_a_replacement_snapshot(self):
+        self.ipc.finished = False
+        self.owner_snapshot('inProgress', text='Long preliminary answer.')
+        self.ask(); self.messages.wait('response')
+        self.complete_durable_turn('Corrected.')
+        self.messages.wait('done')
+        snapshots = [value['text'] for value in self.messages.values if value['type'] == 'response']
+        self.assertEqual(snapshots, ['Long preliminary answer.', 'Corrected.'])
+        self.assertEqual(self.store.page(request())['messages'][-1]['text'], 'Corrected.')
 
     def test_fast_owner_stop_requires_fresh_explicit_idle_snapshot(self):
         self.ipc.finished = False

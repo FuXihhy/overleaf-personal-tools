@@ -38,6 +38,34 @@ function harness() {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('native messaging service worker', () => {
+  it('derives Personal Tools preference scope from the verified tab and filters the reply', async () => {
+    const { runtime, dispatch, ports } = harness();
+    runtime.getPlatformInfo = async () => ({ os: 'mac' } as chrome.runtime.PlatformInfo);
+    const call = dispatch({type:'opt:personal-tools-settings'});
+    await Promise.resolve();
+    const sent = ports[0].postMessage.mock.calls[0][0];
+    expect(sent).toMatchObject({op:'personal-tools-settings',projectId:'0123456789abcdef01234567'});
+    expect(runtime.connectNative).toHaveBeenCalledWith(TEX_NATIVE_HOST);
+    ports[0].receive({id:sent.id,preferences:{defaults:{preview:false},project:{texCompiler:'xelatex',rootFile:'hidden'},secret:'ignored'}});
+    await expect(call.response).resolves.toEqual({defaults:{preview:false},project:{texCompiler:'xelatex'}});
+    expect(ports[0].disconnect).toHaveBeenCalledOnce();
+    await dispatch({type:'opt:personal-tools-settings',projectId:'other'}).response;
+    await dispatch({type:'opt:personal-tools-settings'}, {...sender(), frameId:2}).response;
+    expect(ports).toHaveLength(1);
+  });
+
+  it('keeps browser settings when the native helper stalls or the OS is unsupported', async () => {
+    vi.useFakeTimers();
+    const {runtime, dispatch, ports} = harness();
+    runtime.getPlatformInfo = async () => ({os:'win'} as chrome.runtime.PlatformInfo);
+    await expect(dispatch({type:'opt:personal-tools-settings'}).response).resolves.toEqual({defaults:{},project:{}});
+    expect(ports).toHaveLength(0);
+    runtime.getPlatformInfo = async () => ({os:'mac'} as chrome.runtime.PlatformInfo);
+    const pending=dispatch({type:'opt:personal-tools-settings'}).response;
+    await vi.advanceTimersByTimeAsync(2600);
+    await expect(pending).resolves.toEqual({defaults:{},project:{}});
+    expect(ports[0].disconnect).toHaveBeenCalledOnce();
+  });
   it('limits callers to this extension and top-level Overleaf project tabs', () => {
     expect(allowedNativeSender(sender(), EXTENSION)).toBe(true);
     expect(allowedNativeSender({ ...sender(), url: 'https://cn.overleaf.com/project/0123456789abcdef01234567' }, EXTENSION)).toBe(true);

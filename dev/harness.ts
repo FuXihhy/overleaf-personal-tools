@@ -14,10 +14,14 @@ if(fixtureParams.get('codex-editor-unavailable')==='1')window.addEventListener('
   window.dispatchEvent(new CustomEvent('opt:document-context-result',{detail:JSON.stringify({id,ok:false,pending:true})}));
 });
 const previewRace = fixtureParams.get('preview-race') === '1';
+const codexActivityFixture = fixtureParams.get('codex-activity') === '1';
+const codeCopyFixture = fixtureParams.get('codex-code-copy') === '1';
 const codexLongByDefault = fixtureParams.get('codex-long') === '1';
 const codexFailFirstStatus = fixtureParams.get('codex-status-fail') === '1';
 const codexRoutingFailure = fixtureParams.get('codex-routing-fail') === '1';
 const codexRejectAsk = fixtureParams.get('codex-reject') === '1';
+const desktopBusyFixture = fixtureParams.get('codex-desktop-busy') === '1';
+let busyDesktopChat: string | undefined;
 let syntheticSyncPending = fixtureParams.get('codex-sync-pending') === '1';
 let syntheticSourceFailure = fixtureParams.get('codex-source-fail') === '1';
 const cachedEditors = fixtureParams.get('cached-editors') === '1';
@@ -121,7 +125,7 @@ async function syntheticSourceRequest(request:CodexRequest):Promise<Record<strin
   sourceSyncStatus.textContent=`人工测试 · Complete snapshot ${snapshotId.slice(0,12)}; ${upload.manifest.length} files; ${totalBytes} UTF-8 bytes; ${syntheticSourceChunks} chunks; ${syntheticSourceCommits} commits.`;
   return {type:'source',snapshotId,fileCount:upload.manifest.length,totalBytes};
 }
-type SyntheticMessage={messageId:string;role:'user'|'assistant';text:string;selection?:unknown;answerQuote?:unknown};
+type SyntheticMessage={activity?:string;activityStatus?:'active'|'completed'|'interrupted';messageId:string;role:'user'|'assistant';text:string;selection?:unknown;answerQuote?:unknown};
 type SyntheticConversation={id:string;title:string;updatedAt:number;messages:SyntheticMessage[];remoteState:'idle'|'active'|'unknown';revision:number};
 let syntheticConversation=1;
 let syntheticMessage=0, syntheticDesktopTurn=0, syntheticReadCount=0;
@@ -140,14 +144,32 @@ function updateSyntheticSyncStatus(){
   status.textContent=`人工测试 · desktop turns ${syntheticDesktopTurn}; native history reads ${syntheticReadCount}; remote ${conversation?.remoteState??'idle'}; revision ${conversation?.revision??0}; messages ${conversation?.messages.length??0}.`;
   for(const id of ['fixture-codex-desktop-append','fixture-codex-desktop-start']) (document.getElementById(id) as HTMLButtonElement).disabled=!conversation||syntheticWebReply||conversation.remoteState==='active';
   (document.getElementById('fixture-codex-desktop-finish') as HTMLButtonElement).disabled=!conversation||syntheticWebReply||conversation.remoteState!=='active';
-  (document.getElementById('fixture-codex-release-page') as HTMLButtonElement).disabled=!syntheticSyncPending;
+  (document.getElementById('fixture-codex-release-page') as HTMLButtonElement).disabled=!syntheticSyncPending&&!busyDesktopChat;
 }
 function touchSyntheticConversation(conversation:SyntheticConversation){conversation.updatedAt=Date.now();conversation.revision++;updateSyntheticSyncStatus();}
-if(fixtureParams.get('codex-history')==='1'||fixtureParams.get('quote-return')==='1'){
+if(codeCopyFixture||desktopBusyFixture||fixtureParams.get('codex-history')==='1'||fixtureParams.get('quote-return')==='1'){
   const id=syntheticThreadId();syntheticActiveId=id;
+  if(desktopBusyFixture)busyDesktopChat=id;
   syntheticConversations.set(id,{id,title:'人工测试 · Saved derivation',updatedAt:Date.now(),remoteState:'idle',revision:1,messages:Array.from({length:42},(_,i)=>({messageId:syntheticMessageId(),role:i%2?'assistant':'user',text:i%2?`Saved answer ${i}: \\(x_${i}^2\\).`:`Saved question ${i+1}`}))});
   syntheticConversation++;
   const second=syntheticThreadId();syntheticConversations.set(second,{id:second,title:'人工测试 · Another conversation',updatedAt:Date.now()-60000,remoteState:'idle',revision:1,messages:[{messageId:syntheticMessageId(),role:'user',text:'What is the derivative?'},{messageId:syntheticMessageId(),role:'assistant',text:'It is \\(2x\\).'}]});
+  if (codeCopyFixture) {
+    // In this fixture only, compare the exact clipboard payload in memory.
+    const body = [
+      'Consequently, whenever $i\\neq k$, the following diagram commutes.',
+      '', '\\begin{tikzpicture}', '  \\node (A) at (0,0) {$A$};', '  \\node (B) at (2,0) {$B$};',
+      '  \\draw[->] (A) -- (B);', '\\end{tikzpicture}',
+    ].join('\n');
+    syntheticConversations.get(id)!.messages.at(-1)!.text =
+      ['## 正文与 TikZ 图', '项目已加载 `tikz`。', '```latex', body, '```', '图中的箭头从左指向右。'].join('\n');
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status'); status.textContent = 'Simulated clipboard ready.';
+    document.getElementById('fixture-codex-copy-status')!.before(status);
+    let count = 0;
+    Object.defineProperty(navigator, 'clipboard', { value: { async writeText(value: string) {
+      status.textContent = 'Simulated clipboard ' + ++count + (value === body ? ' matched exact LaTeX.' : ' mismatch.');
+    } } });
+  }
   if(fixtureParams.get('quote-return')==='1'){
     const c=syntheticConversations.get(id)!;
     const sourceQuote=(path:keyof typeof sources,text:string)=>{const source=sources[path],from=source.indexOf(text);return {path,text,from,to:from+text.length,startLine:source.slice(0,from).split('\n').length,endLine:source.slice(0,from+text.length).split('\n').length,before:'',after:''};};
@@ -160,6 +182,10 @@ if(fixtureParams.get('codex-history')==='1'||fixtureParams.get('quote-return')==
       {messageId:syntheticMessageId(),role:'user',text:'Return to the answer on an older history page.',answerQuote:{messageId:c.messages[1].messageId,text:'The original quoted answer explains \\(x^2+y^2\\).'}},
       {messageId:syntheticMessageId(),role:'assistant',text:'The original answer is preserved in the same conversation.'},
     );
+    if(fixtureParams.get('notice-test')==='1'){
+      const missing='This deliberately missing passage was removed.';
+      c.messages.push({messageId:syntheticMessageId(),role:'user',text:'Synthetic stale quotation: the source no longer contains this passage.',selection:{path:'main.tex',text:missing,from:0,to:missing.length,startLine:1,endLine:1,before:'',after:''}});
+    }
   }
 }
 // Visible controls mutate only this in-memory synthetic host. The real content
@@ -174,7 +200,8 @@ const addSyntheticDesktopTurn=(active:boolean)=>{
   conversation.remoteState=active?'active':'idle';touchSyntheticConversation(conversation);
 };
 document.getElementById('fixture-codex-desktop-append')!.onclick=()=>addSyntheticDesktopTurn(false);
-document.getElementById('fixture-codex-release-page')!.onclick=()=>{syntheticSyncPending=false;updateSyntheticSyncStatus();};
+if(desktopBusyFixture)document.getElementById('fixture-codex-release-page')!.textContent='Release simulated Desktop writer';
+document.getElementById('fixture-codex-release-page')!.onclick=()=>{syntheticSyncPending=false;busyDesktopChat=undefined;updateSyntheticSyncStatus();};
 document.getElementById('fixture-codex-desktop-start')!.onclick=()=>addSyntheticDesktopTurn(true);
 document.getElementById('fixture-codex-desktop-finish')!.onclick=()=>{
   const conversation=syntheticActiveId?syntheticConversations.get(syntheticActiveId):undefined;
@@ -194,7 +221,7 @@ function syntheticCodexPort(options: { name: string }) {
   const messageListeners=new Set<(message: unknown)=>void>();
   const disconnectListeners=new Set<()=>void>();
   let disconnected=false;
-  let active: {id:string;text:string;conversationId:string;turnId:string;canSteer:boolean;timers:ReturnType<typeof setTimeout>[]} | undefined;
+  let active: {id:string;text:string;activity?:string;activityStatus?:'active'|'completed'|'interrupted';conversationId:string;turnId:string;canSteer:boolean;timers:ReturnType<typeof setTimeout>[]} | undefined;
   let progressTimer:ReturnType<typeof setInterval> | undefined;
   let progressPhase='idle',progressChunk=0,progressTotal=0;
   const updateProgress=()=>{
@@ -209,11 +236,11 @@ function syntheticCodexPort(options: { name: string }) {
   };
   const finishProgress=(phase:string)=>{progressPhase=phase;clearInterval(progressTimer);progressTimer=undefined;updateProgress();setTimeout(updateProgress,800);};
   const threadId=()=>syntheticActiveId;
-  const saveAnswer=(pending:{text:string;conversationId:string})=>{const c=syntheticConversations.get(pending.conversationId);syntheticWebReply=false;if(c){if(pending.text)c.messages.push({messageId:syntheticMessageId(),role:'assistant',text:pending.text});c.remoteState='idle';touchSyntheticConversation(c);}else updateSyntheticSyncStatus();};
+  const saveAnswer=(pending:{text:string;activity?:string;activityStatus?:'active'|'completed'|'interrupted';conversationId:string})=>{const c=syntheticConversations.get(pending.conversationId);syntheticWebReply=false;if(c){if(pending.text || pending.activity)c.messages.push({messageId:syntheticMessageId(),role:'assistant',text:pending.text,...(pending.activity?{activity:pending.activity,activityStatus:pending.activityStatus}:{})});c.remoteState='idle';touchSyntheticConversation(c);}else updateSyntheticSyncStatus();};
   const emit=(message:unknown)=>{if(!disconnected)for(const listener of messageListeners)listener(message);};
   const stop=()=>{
     const pending=active;active=undefined;
-    if(pending){for(const timer of pending.timers)clearTimeout(timer);saveAnswer(pending);emit({id:pending.id,type:'done',text:pending.text,threadId:threadId()});finishProgress('cancelled');}
+    if(pending){for(const timer of pending.timers)clearTimeout(timer);pending.activityStatus='interrupted';saveAnswer(pending);emit({id:pending.id,type:'done',text:pending.text,activity:pending.activity,activityStatus:pending.activityStatus,threadId:threadId()});finishProgress('cancelled');}
   };
   return {
     name:options.name,
@@ -234,7 +261,7 @@ function syntheticCodexPort(options: { name: string }) {
         if(request.op==='history-select')syntheticActiveId=id;
         const end=request.cursor?Number(request.cursor):c?.messages.length??0,start=Math.max(0,end-12);
         syntheticReadCount++;updateSyntheticSyncStatus();
-        const page={id:request.id,type:'history',conversationId:id,activeConversationId:syntheticActiveId,
+        const page={id:request.id,type:'history',conversationId:id,conversationTitle:c?.title,activeConversationId:syntheticActiveId,
           ...(syntheticSyncPending?{remoteState:'unknown',syncPending:true}:{remoteState:c?.remoteState??'idle',syncRevision:syntheticRevision(c)}),
           messages:structuredClone(c?.messages.slice(start,end)??[]),...(start?{nextCursor:String(start)}:{})};
         queueMicrotask(()=>emit(page));return;
@@ -246,7 +273,9 @@ function syntheticCodexPort(options: { name: string }) {
         setTimeout(()=>{
           const fail=(codexFailFirstStatus || codexRoutingFailure) && attempt===1;
           status.textContent=`人工测试 · catalogue request ${attempt}: ${fail?'simulated first-request failure':'two simulated models loaded'}.`;
-          emit({id:request.id,type:'status',available:!fail,authenticated:!fail,...(fail && codexRoutingFailure?{errorCode:'routing_timeout',retryable:true,diagnostic:'Synthetic account/read: workspace routing discovery timed out'}:{}),message:fail?(codexRoutingFailure?'Codex workspace connection timed out.':'人工测试：首次连接失败，请重试。'):'人工测试：模拟连接，未调用真实 Codex。',models:fail?[]:[
+          const route = desktopBusyFixture && !fail && syntheticActiveId
+            ? {conversationId:syntheticActiveId,conversationRoute:busyDesktopChat===syntheticActiveId?'blocked':'unlocked'} : {};
+          emit({id:request.id,type:'status',available:!fail,authenticated:!fail,...route,...(!fail?{connectionKind:'standalone',projectReaderReady:true}:{}),...(fail && codexRoutingFailure?{errorCode:'routing_timeout',retryable:true,diagnostic:'Synthetic account/read: workspace routing discovery timed out'}:{}),message:fail?(codexRoutingFailure?'Codex workspace connection timed out.':'人工测试：首次连接失败，请重试。'):'人工测试：模拟连接，未调用真实 Codex。',models:fail?[]:[
             {id:'synthetic-model-a',displayName:'人工测试 · Model A',efforts:['low','medium','high','xhigh']},
             {id:'synthetic-model-b',displayName:'人工测试 · Model B',efforts:['minimal','low','medium']},
             ...(codexRoutingFailure?[{id:'gpt-6-astra',displayName:'人工测试 · GPT-6-Astra',efforts:['low','medium','high','xhigh','max','ultra']}]:[]),
@@ -282,6 +311,9 @@ function syntheticCodexPort(options: { name: string }) {
         queueMicrotask(()=>emit({id:request.id,type:'error',message:'人工测试：模拟桌面对话已更新，请先同步。'}));return;
       }
       if(current?.remoteState==='active'){queueMicrotask(()=>emit({id:request.id,type:'error',message:'人工测试：模拟桌面端仍在回复。'}));return;}
+      if(current && current.id===busyDesktopChat){
+        queueMicrotask(()=>emit({id:request.id,type:'error',errorCode:'desktop_unavailable',conversationId:current.id,notAccepted:true,message:'Simulated handoff unavailable.'}));return;
+      }
       if(codexRejectAsk){queueMicrotask(()=>emit({id:request.id,type:'error',notAccepted:true,message:'人工测试：模拟上下文参数被拒绝，问题未发送。'}));return;}
       const long=codexLongByDefault || request.question?.includes('[LONG-QA]');
       const longAnswer=[
@@ -307,14 +339,22 @@ function syntheticCodexPort(options: { name: string }) {
       const conversation=syntheticConversations.get(syntheticActiveId)!;
       conversation.messages.push({messageId:syntheticMessageId(),role:'user',text:request.question!,...(request.selection?{selection:request.selection}:{}),...(request.answerQuote?{answerQuote:request.answerQuote}:{})});
       conversation.remoteState='active';syntheticWebReply=true;touchSyntheticConversation(conversation);
-      const pending={id:request.id,text:'',conversationId:syntheticActiveId,turnId:crypto.randomUUID(),canSteer:!request.providerId,timers:[] as ReturnType<typeof setTimeout>[]};active=pending;
+      const pending:NonNullable<typeof active>={id:request.id,text:'',conversationId:syntheticActiveId,turnId:crypto.randomUUID(),canSteer:!request.providerId,timers:[] as ReturnType<typeof setTimeout>[]};active=pending;
       progressPhase='streaming';progressChunk=0;progressTotal=chunks.length;updateProgress();
       clearInterval(progressTimer);progressTimer=setInterval(updateProgress,250);
       queueMicrotask(()=>emit({id:request.id,type:'started',threadId:threadId(),turnId:pending.turnId,canSteer:pending.canSteer}));
+      const answerDelay=codexActivityFixture?8000:0;
+      if(codexActivityFixture){
+        const progress=['人工测试：先核对项目中的定义与符号。','人工测试：检查 \\(x^2\\) 的导数，并对照上下文。','人工测试：核对完成，接下来给出正式回答。'];
+        progress.forEach((text,index)=>pending.timers.push(setTimeout(()=>{
+          if(active!==pending)return;pending.activity=[pending.activity,text].filter(Boolean).join('\n\n');pending.activityStatus='active';
+          emit({id:request.id,type:'response',text:'',activity:pending.activity,activityStatus:pending.activityStatus,turnId:pending.turnId});
+        },150+index*2000)));
+      }
       chunks.forEach((chunk,index)=>pending.timers.push(setTimeout(()=>{
-        if(active!==pending)return;pending.text+=chunk;progressChunk=index+1;emit({id:request.id,type:'delta',text:chunk});
-      },160+index*interval)));
-      pending.timers.push(setTimeout(()=>{if(active!==pending)return;active=undefined;saveAnswer(pending);emit({id:request.id,type:'done',text:pending.text,threadId:threadId()});finishProgress('complete');},200+chunks.length*interval));
+        if(active!==pending)return;pending.text+=chunk;progressChunk=index+1;if(codexActivityFixture){pending.activityStatus='completed';emit({id:request.id,type:'response',text:pending.text,activity:pending.activity,activityStatus:pending.activityStatus,turnId:pending.turnId});}else emit({id:request.id,type:'delta',text:chunk});
+      },answerDelay+160+index*interval)));
+      pending.timers.push(setTimeout(()=>{if(active!==pending)return;active=undefined;saveAnswer(pending);emit({id:request.id,type:'done',text:pending.text,activity:pending.activity,activityStatus:pending.activityStatus,threadId:threadId()});finishProgress('complete');},answerDelay+200+chunks.length*interval));
     },
     disconnect(){if(disconnected)return;stop();disconnected=true;for(const listener of disconnectListeners)listener();},
   };
@@ -325,8 +365,9 @@ Object.defineProperty(window, 'chrome', { configurable: true, value: {
     id:'synthetic-extension',
     getURL(path:string){return `${location.origin}/dist/${path}`;},
     connect:syntheticCodexPort,
-    sendMessage(message:{type?:string;accountId?:string;projectId?:string;providerId?:string;action?:string;messages?:unknown[];items?:unknown[];expectedRevision?:string},callback?:(value:unknown)=>void){
+    sendMessage(message:{type?:string;accountId?:string;projectId?:string;providerId?:string;action?:string;messages?:unknown[];items?:unknown[];expectedRevision?:string;leaseToken?:string},callback?:(value:unknown)=>void){
       let result:unknown={available:false,message:'人工测试页面未连接本机服务。',diagnostics:['人工测试页面未连接本机服务。']};
+      if(message.type==='opt:cache-page' && message.leaseToken)result={ok:true,documentId:'synthetic-project-document',leaseToken:message.leaseToken};
       if(message.type==='opt:codex-history'){
         const key=`${message.accountId}:${message.projectId}:${message.providerId || 'codex'}`;
         if(message.action==='read')result={messages:structuredClone(historyStorage.get(key)??[])};

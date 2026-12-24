@@ -41,11 +41,11 @@ def request(**values):
     return result
 
 
-def assert_additional_context_contract(params):
+def assert_additional_context_contract(params, mode='project'):
     """Fake transports enforce the runtime's name constraint, not just shape."""
     contexts = params['additionalContext']
     assert len(contexts) >= 2, 'Expected manuscript data plus current application instructions'
-    assert contexts[host.APPLICATION_CONTEXT_SLOT] == {'kind': 'application', 'value': host.INSTRUCTIONS}
+    assert contexts[host.APPLICATION_CONTEXT_SLOT] == {'kind': 'application', 'value': host.access_instructions(mode)}
     for identifier, entry in contexts.items():
         assert re.fullmatch(r'[a-z][a-z0-9_]{0,63}', identifier), 'Invalid context identifier'
         assert len(entry['value'].encode('utf-8')) <= host.MAX_VALUE_BYTES, 'Context must not be truncated'
@@ -103,8 +103,9 @@ class FakeServer:
         if method == 'thread/name/set':
             return {}
         if method == 'turn/start':
-            assert_additional_context_contract(params)
+            assert_additional_context_contract(params, getattr(self, 'access_mode', 'project'))
             self.current_turn = str(uuid.uuid4())
+            self.events.put({'method': 'item/started', 'params': {'threadId': THREAD, 'turnId': self.current_turn, 'item': {'id': 'answer', 'type': 'agentMessage', 'phase': 'final_answer', 'text': ''}}})
             self.events.put({'method': 'item/agentMessage/delta', 'params': {'threadId': THREAD, 'turnId': self.current_turn, 'itemId': 'answer', 'delta': 'First '}})
             if self.finish:
                 self.events.put({'method': 'item/agentMessage/delta', 'params': {'threadId': THREAD, 'turnId': self.current_turn, 'itemId': 'answer', 'delta': 'answer.'}})
@@ -247,7 +248,7 @@ class ConfigurationIsolationTests(unittest.TestCase):
     def test_disables_inherited_entries_with_inline_tables_not_dotted_quotes(self):
         instances=[]
         class FakeRpc:
-            def __init__(self,cwd,executable=None,overrides=(),deadline=None):
+            def __init__(self,cwd,executable=None,overrides=(),deadline=None,access_mode='project'):
                 self.overrides=overrides;self.closed=False;instances.append(self)
             def request(self,method,params,timeout=None):
                 self.asserted=(method,params)
@@ -322,7 +323,7 @@ class HostTests(unittest.TestCase):
         self.native.handle(request())
         done=self.messages.wait('done')
         self.assertEqual(done['text'],'First answer.');self.assertEqual(done['threadId'],THREAD)
-        self.messages.wait('delta')
+        self.messages.wait('response')
         while self.native.busy:time.sleep(.005)
         self.native.handle(request(id='ask-2'))
         self.messages.wait('done','ask-2')
@@ -347,6 +348,26 @@ class HostTests(unittest.TestCase):
             self.native.handle(request())
             self.messages.wait('done','ask-2')
         self.assertFalse(any(e['type']=='error' for e in self.messages.values))
+    def test_explicit_astra_ultra_override_lower_defaults_on_start_and_resume(self):
+        # FakeServer returns test-model/high on both start and resume. Neither
+        # value may replace the explicit choice at the turn admission boundary.
+        settings = dict(request()['settings'], model='gpt-6.2-astra', effort='ultra')
+        for identifier, method in (('new-astra', 'thread/start'), ('resumed-astra', 'thread/resume')):
+            with self.subTest(method=method):
+                offset = len(self.server.calls)
+                self.native.handle(request(id=identifier, settings=settings))
+                self.messages.wait('done', identifier)
+                calls = self.server.calls[offset:]
+                setup = next(params for name, params in calls if name == method)
+                self.assertEqual(setup['model'], 'gpt-6.2-astra')
+                starts = [params for name, params in calls if name == 'turn/start']
+                self.assertEqual(len(starts), 1)
+                params = starts[0]
+                self.assertEqual(params['model'], 'gpt-6.2-astra')
+                self.assertEqual(params['effort'], 'ultra')
+                self.assertEqual(params['collaborationMode']['settings']['model'], 'gpt-6.2-astra')
+                self.assertEqual(params['collaborationMode']['settings']['reasoning_effort'], 'ultra')
+        self.assertFalse(any(event['type'] == 'error' for event in self.messages.values))
     def test_oversized_answer_is_interrupted_and_returns_explicit_error(self):
         with mock.patch.object(host,'MAX_OUTPUT',4):
             self.native.handle(request())
@@ -356,14 +377,14 @@ class HostTests(unittest.TestCase):
         self.assertIn('turn/interrupt',[c[0] for c in self.server.calls])
     def test_cancel_finishes_original_request_and_acknowledges_cancel(self):
         self.server.finish=False;self.native.handle(request())
-        self.messages.wait('delta')
+        self.messages.wait('response')
         self.native.handle({'version':1,'id':'cancel','op':'cancel'})
         self.assertTrue(self.messages.wait('done','cancel')['cancelled'])
         result=self.messages.wait('done')
         self.assertTrue(result['cancelled']);self.assertEqual(result['text'],'First ')
         self.assertIn('turn/interrupt',[c[0] for c in self.server.calls])
     def test_busy_request_rejected_instead_of_silently_replacing(self):
-        self.server.finish=False;self.native.handle(request());self.messages.wait('delta')
+        self.server.finish=False;self.native.handle(request());self.messages.wait('response')
         self.native.handle(request(id='second'))
         self.assertIn('already answering',self.messages.wait('error','second')['message'])
     def test_reset_does_not_archive_or_delete_codex_thread(self):

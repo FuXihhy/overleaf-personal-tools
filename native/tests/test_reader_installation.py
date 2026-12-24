@@ -220,6 +220,7 @@ class DesktopReaderStartupTests(unittest.TestCase):
         self.native.active_thread = THREAD
         self.native.active_turn = TURN
         self.native.server = self.server
+        self.native.server_access = 'project'
         self.native.desktop_routed = True
         self.native.desktop = self.ipc
         with self.assertRaisesRegex(host.HostError, 'Restart Codex Desktop once'):

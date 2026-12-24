@@ -11,6 +11,7 @@ if os.name != 'nt':
     import resource
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 MAX_MESSAGE = 10 * 1024 * 1024
 MAX_FILE = 2 * 1024 * 1024
 MAX_SOURCE = 8 * 1024 * 1024
@@ -38,6 +39,80 @@ FORBIDDEN_NAMES = {"texmf.cnf", "texmfvars.cnf", "texmfconfig", "ls-r", ".latexm
 
 class HostError(Exception):
     pass
+
+
+def personal_tools_settings(project_id, home=None):
+    """Read only this active module's four preview/completion choices."""
+    if sys.platform != 'darwin' or not isinstance(project_id, str) or not re.fullmatch(r'[a-f0-9]{24}', project_id):
+        return {}
+    home = Path.home() if home is None else home
+    library = Path('Library/Application Support/Personal Tools/ProjectLibrary')
+    source = Path('Desktop/Code/Personal Tools/Projects/Overleaf')
+
+    def directory(relative):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(home, flags)
+        try:
+            for name in relative.parts:
+                child = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                if os.fstat(fd).st_uid != os.getuid():
+                    raise ValueError()
+            return os.dup(fd)
+        finally:
+            os.close(fd)
+
+    def read(relative, maximum):
+        parent = directory(relative.parent)
+        try:
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, 'rb') as stream:
+                meta = os.fstat(fd)
+                if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1 or meta.st_size > maximum:
+                    raise ValueError()
+                raw = stream.read(maximum + 1)
+                if len(raw) > maximum:
+                    raise ValueError()
+                value = json.loads(raw)
+                if not isinstance(value, dict):
+                    raise ValueError()
+                return value
+        finally:
+            os.close(parent)
+
+    def preferences(values):
+        if not isinstance(values, dict):
+            return {}
+        result = {key: values[key] for key in ('preview', 'completion') if type(values.get(key)) is bool}
+        for key, choices in [('previewEngine', ('tex', 'mathjax')), ('texCompiler', COMPILERS)]:
+            if values.get(key) in choices:
+                result[key] = values[key]
+        return result
+
+    try:
+        active = library / '已安装/overleaf'
+        data = library / '数据/overleaf'
+        receipt = read(active / '.receipt.json', 2_000_000)
+        manifest = receipt.get('manifest')
+        if (not isinstance(manifest, dict) or manifest.get('id') != 'overleaf' or manifest.get('runtime') != 'local-web'
+                or receipt.get('sourcePath') != str(home / source) or not isinstance(receipt.get('owner'), str)):
+            return {}
+        fd = directory(source)
+        try:
+            info = os.fstat(fd)
+            identity = {'device': info.st_dev, 'inode': info.st_ino}
+        finally:
+            os.close(fd)
+        if (receipt.get('sourceIdentity') != identity or read(active / 'personal-tools.json', 65536) != manifest
+                or read(data / '.owner.json', 4096) != {'id': 'overleaf', 'owner': receipt['owner'], 'source': identity}):
+            return {}
+        settings = read(data / 'settings.json', 65536)
+        projects = settings.get('projects', {})
+        return {'defaults': preferences(settings.get('defaults')),
+                'project': preferences(projects.get(project_id) if isinstance(projects, dict) else None)}
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 def compiler_paths():
@@ -474,7 +549,9 @@ def main():
         try:
             if not isinstance(request.get("id"), str) or len(request["id"]) > 128 or request.get("version") != 1:
                 raise HostError("Native 请求 ID 或协议版本无效。")
-            if request.get("op") == "status":
+            if request.get("op") == "personal-tools-settings":
+                result = {'id': request['id'], 'preferences': personal_tools_settings(request.get('projectId'))}
+            elif request.get("op") == "status":
                 result = dict(status(), id=request.get("id"))
             else:
                 result = render(request, cancel)

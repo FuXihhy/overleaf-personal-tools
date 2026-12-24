@@ -3,6 +3,19 @@ import {mergeConversationHistory} from '../src/codex/history-state';
 import type {CodexMessage} from '../src/codex/types';
 const message=(text:string):CodexMessage=>({role:'user',text});
 describe('native history reconciliation',()=>{
+  it('replaces the live activity with the finished activity and answer using the same message identity', () => {
+    const older = message('Older page');
+    const active: CodexMessage = { role: 'assistant', messageId: 'turn-1', text: '', activity: 'Reading source', activityStatus: 'active' };
+    const completed: CodexMessage = { ...active, text: 'Final answer', activity: 'Read the source and checked notation', activityStatus: 'completed' };
+    expect(mergeConversationHistory('same', [older, active], 'earlier', { id: 'read', type: 'history', conversationId: 'same', messages: [completed] }))
+      .toEqual({ id: 'same', messages: [older, completed], cursor: 'earlier' });
+  });
+  it('does not equate legacy answers that share text but have different activity or completion state', () => {
+    const original: CodexMessage = { role: 'assistant', text: 'Answer', activity: 'First progress', activityStatus: 'active' };
+    for (const latest of [{ ...original, activity: 'Different progress' }, { ...original, activityStatus: 'completed' as const }]) {
+      expect(mergeConversationHistory('same', [message('Old'), original], 'earlier', { id: 'read', type: 'history', conversationId: 'same', messages: [latest] }).messages).toEqual([latest]);
+    }
+  });
   it('does not merge otherwise identical messages whose quoted answers differ',()=>{
     const first={...message('Why?'),answerQuote:{text:'First answer'}};
     const second={...message('Why?'),answerQuote:{text:'Second answer'}};

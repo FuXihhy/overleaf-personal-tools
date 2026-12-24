@@ -39,6 +39,13 @@ const openCodex = () => {
   if(parent.getAttribute('aria-expanded')!=='true')parent.click();
   document.getElementById('opt-settings-codex-tab')!.click();
 };
+// jsdom never emits browser-trusted events. Exercise the callback with a
+// trusted selection in addition to tests dispatching normal synthetic events.
+const chooseAccess = (mode:string) => {
+  const select=document.getElementById('opt-codex-access-mode') as HTMLSelectElement;
+  select.value=mode;
+  select.onchange!.call(select,{isTrusted:true} as Event);
+};
 
 describe('native settings integration', () => {
   let panel: ReturnType<typeof mountNativeSettings>;
@@ -144,6 +151,40 @@ describe('native settings integration', () => {
     reject(new Error('Storage unavailable'));await flush();
     expect(select.disabled).toBe(false);expect(select.value).toBe('queue');expect(model.codexBusyMessageBehavior).toBeUndefined();
     expect(document.getElementById('opt-settings-panel')!.textContent).toContain('Storage unavailable');
+  });
+
+  it.each([undefined, '11111111-2222-3333-4444-555555555555'])('offers opt-in conversation naming with either provider (%s)', async providerId => {
+    if (providerId) model.codexProviders = [{ id: providerId, name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'test', hasKey: true }];
+    model.codex = { enabled: true, providerId, model: '', effort: '', instructions: '', contextMode: 'project' };
+    actions.setCodexAskForTitle = vi.fn(async enabled => { model.codexAskForTitle = enabled; });
+    actions.saveCodex = vi.fn(async () => {});
+    nativeDialog(); await flush(); openCodex();
+    const control = () => document.querySelector<HTMLInputElement>('#opt-codex-ask-for-title')!;
+    const toggle = control();
+    expect(toggle.closest('[hidden]')).toBeNull();
+    expect(toggle.checked).toBe(false);
+    expect(toggle.parentElement!.className).toBe('form-switch');
+    expect(toggle.labels![0].textContent).toBe('新建时提示命名');
+    expect(document.getElementById(toggle.getAttribute('aria-describedby')!)!.textContent).toContain('按 Esc 可跳过');
+    toggle.click(); await flush(); panel.update();
+    expect(actions.setCodexAskForTitle).toHaveBeenCalledExactlyOnceWith(true);
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+    document.documentElement.lang = 'en'; await flush();
+    expect(control().labels![0].textContent).toBe('Ask for a conversation name');
+    expect(control().checked).toBe(true);
+    model.codexAskForTitle = false; panel.update(); expect(control().checked).toBe(false);
+  });
+
+  it('keeps a pending naming choice and rolls back when saving fails', async () => {
+    let reject!: (reason: Error) => void;
+    actions.setCodexAskForTitle = vi.fn(() => new Promise<void>((_, fail) => { reject = fail; }));
+    nativeDialog(); await flush(); openCodex();
+    const toggle = document.querySelector<HTMLInputElement>('#opt-codex-ask-for-title')!;
+    toggle.click(); panel.update();
+    expect(toggle.disabled).toBe(true); expect(toggle.checked).toBe(true);
+    reject(new Error('Storage unavailable')); await flush();
+    expect(toggle.disabled).toBe(false); expect(toggle.checked).toBe(false);
+    expect(document.getElementById('opt-codex-status')!.textContent).toContain('Storage unavailable');
   });
 
   it('keeps formula click-copy opt-in and saves it without resetting model or instruction drafts', async () => {
@@ -829,6 +870,96 @@ describe('native settings integration', () => {
     expect(document.getElementById('opt-settings-panel')?.textContent).not.toMatch(/API key|localhost|端口/);
   });
 
+  it('puts a native access selector immediately under effort, updates its description, and saves only explicit choices',async()=>{
+    document.documentElement.lang='en';
+    model.codex={enabled:true,model:'astro',effort:'high',instructions:'Use local notation',contextMode:'selection'};
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    const dialog=nativeDialog();await flush();openCodex();
+    const select=document.getElementById('opt-codex-access-mode') as HTMLSelectElement;
+    const effort=document.getElementById('opt-codex-effort')!;
+    expect(select.className).toEqual(effort.className);
+    expect(effort.closest('.ide-setting')!.nextElementSibling).toBe(select.closest('.ide-setting'));
+    expect(select.labels![0].textContent).toBe('Access mode');
+    expect([...select.options].map(option=>option.text)).toEqual(['Project only','Research','Full Codex']);
+    expect(select.value).toBe('project');
+    const hint=document.getElementById(select.getAttribute('aria-describedby')!)!;
+    expect(hint.textContent).toContain('Web search and local commands stay off');
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+    chooseAccess('research');await panel.flushCodexSettings();
+    expect(hint.textContent).toContain('search providers');
+    expect(model.codex).toMatchObject({accessMode:'research',model:'astro',effort:'high',instructions:'Use local notation',contextMode:'selection'});
+    chooseAccess('full');await panel.flushCodexSettings();
+    expect(model.codex.accessMode).toBe('full');
+    expect(hint.textContent).toContain('trusted projects');expect(hint.textContent).toContain('edit files and run commands');
+    dialog.remove();await flush();nativeDialog();await flush();openCodex();
+    expect((document.getElementById('opt-codex-access-mode') as HTMLSelectElement).value).toBe('full');
+    document.documentElement.lang='zh';await flush();
+    const translated=document.getElementById('opt-codex-access-mode') as HTMLSelectElement;
+    expect(translated.labels![0].textContent).toBe('访问模式');
+    expect(translated.value).toBe('full');
+    expect([...translated.options].map(option=>option.text)).toEqual(['仅限项目','联网研究','完整 Codex']);
+    expect(document.getElementById('opt-codex-access-mode-description')!.textContent).toContain('修改文件、执行命令');
+    chooseAccess('project');await panel.flushCodexSettings();
+    expect(model.codex).not.toHaveProperty('accessMode');
+    expect(actions.saveCodex).toHaveBeenCalledTimes(3);
+  });
+
+  it('discards Codex permissions on switching to an API and never restores them implicitly',async()=>{
+    const id='11111111-2222-3333-4444-555555555555';
+    model.codexProviders=[{id,name:'DeepSeek',baseUrl:'https://api.deepseek.com',model:'test',hasKey:true}];
+    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'project',accessMode:'full'};
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    nativeDialog();await flush();openCodex();
+    const select=document.getElementById('opt-codex-access-mode') as HTMLSelectElement;
+    const provider=document.getElementById('opt-codex-provider') as HTMLSelectElement;
+    provider.value=id;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(select.disabled).toBe(true);expect(select.closest<HTMLElement>('.ide-setting')!.hidden).toBe(true);
+    expect(model.codex).not.toHaveProperty('accessMode');
+    chooseAccess('research');expect(actions.saveCodex).toHaveBeenCalledTimes(1);
+    provider.value='';provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(select.disabled).toBe(false);expect(select.closest<HTMLElement>('.ide-setting')!.hidden).toBe(false);
+    expect(select.value).toBe('project');expect(model.codex).not.toHaveProperty('accessMode');
+  });
+
+  it('rejects synthetic permission changes and prevents a synthetic click from broadening account defaults',async()=>{
+    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'project'};
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    actions.defaultsCodex=vi.fn(async()=>{});
+    nativeDialog();await flush();openCodex();
+    const select=document.getElementById('opt-codex-access-mode') as HTMLSelectElement;
+    select.value='full';select.dispatchEvent(new Event('change'));await flush();
+    expect(select.value).toBe('project');expect(actions.saveCodex).not.toHaveBeenCalled();
+    chooseAccess('research');await panel.flushCodexSettings();
+    const instructions=document.getElementById('opt-codex-instructions') as HTMLTextAreaElement;
+    instructions.value='untrusted';instructions.dispatchEvent(new Event('input'));
+    expect(instructions.value).toBe('');
+    const defaults=document.querySelector<HTMLButtonElement>('[data-opt-action=codex-defaults]')!;
+    defaults.click();await flush();expect(actions.defaultsCodex).not.toHaveBeenCalled();
+    defaults.onclick!.call(defaults,{isTrusted:true} as PointerEvent);await flush();
+    expect(actions.defaultsCodex).toHaveBeenCalledTimes(1);
+    expect(actions.saveCodex).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores synthetic project instructions, source changes and saved defaults in the extension before any access opt-in',async()=>{
+    panel.destroy();
+    vi.stubGlobal('chrome',{runtime:{id:'test',getURL:(path:string)=>'chrome-extension://test/'+path,getManifest:()=>({})}});
+    const id='11111111-2222-3333-4444-555555555555';
+    model.codexProviders=[{id,name:'DeepSeek',baseUrl:'https://api.deepseek.com',model:'test',hasKey:true}];
+    model.codex={enabled:true,model:'',effort:'',instructions:'Keep notation',contextMode:'project'};
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    actions.defaultsCodex=vi.fn(async()=>{});
+    panel=mountNativeSettings(()=>model,actions);
+    nativeDialog();await flush();openCodex();
+    const instructions=document.getElementById('opt-codex-instructions') as HTMLTextAreaElement;
+    instructions.value='untrusted';instructions.dispatchEvent(new Event('input'));
+    expect(instructions.value).toBe('Keep notation');
+    const provider=document.getElementById('opt-codex-provider') as HTMLSelectElement;
+    provider.value=id;provider.dispatchEvent(new Event('change'));expect(provider.value).toBe('');
+    document.querySelector<HTMLButtonElement>('[data-opt-action=codex-defaults]')!.click();
+    await panel.flushCodexSettings();
+    expect(actions.saveCodex).not.toHaveBeenCalled();expect(actions.defaultsCodex).not.toHaveBeenCalled();
+  });
+
   it('flushes Codex instructions when switching tabs while preserving the Preview draft',async()=>{
     actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
     nativeDialog();await flush();openPreview();
@@ -882,6 +1013,33 @@ describe('native settings integration', () => {
     effort.value='high';effort.dispatchEvent(new Event('change'));await flush();panel.update();
     expect(model.codex).toMatchObject({contextMode:'selection',effort:'high'});
     expect(document.getElementById('opt-codex-status')!.textContent).not.toContain('Storage unavailable');
+  });
+
+  it('flushes model and effort changes after closing the dialog before allowing a request',async()=>{
+    model.codex={enabled:true,model:'',effort:'',contextMode:'project',instructions:''};
+    model.codexModels=[{id:'gpt-6-astra',displayName:'Astra',efforts:['high','ultra']}];
+    let finish!:()=>void,started=false;
+    actions.saveCodex=vi.fn(async next=>{if(!started){started=true;await new Promise<void>(resolve=>{finish=resolve;});}model.codex={...next};});
+    nativeDialog();await flush();openCodex();
+    const selected=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    selected.value='gpt-6-astra';selected.dispatchEvent(new Event('change'));await flush();
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    effort.value='ultra';effort.dispatchEvent(new Event('change'));
+    document.querySelector('[role=dialog]')!.remove();await flush();
+    let ready=false;const saving=panel.flushCodexSettings().then(()=>{ready=true;});await flush();
+    expect(ready).toBe(false);expect(model.codex.model).toBe('');
+    finish();await saving;expect(model.codex).toMatchObject({model:'gpt-6-astra',effort:'ultra'});
+  });
+
+  it('rejects the request settings barrier while autosave still fails after dialog closure',async()=>{
+    model.codex={enabled:true,model:'',effort:'',contextMode:'project',instructions:''};
+    actions.saveCodex=vi.fn(async()=>{throw new Error('Storage unavailable');});
+    nativeDialog();await flush();openCodex();
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    effort.value='high';effort.dispatchEvent(new Event('change'));await flush();
+    document.querySelector('[role=dialog]')!.remove();await flush();
+    await expect(panel.flushCodexSettings()).rejects.toThrow('Storage unavailable');
+    expect(model.codex.effort).toBe('');
   });
 
   it('shows accessible API reading limits after Context and explains the extra cost before editing',async()=>{

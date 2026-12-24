@@ -26,6 +26,23 @@ export function completionListChanged(records: MutationRecord[]): boolean {
 }
 
 export const completionSourceStyles = `
+  /* CodeMirror owns positioning and keyboard behavior; constrain only our help. */
+  .cm-tooltip.cm-completionInfo:has(> .opt-completion-info){
+    box-sizing:border-box;max-width:min(22rem,calc(100vw - 2rem));
+    max-height:min(10rem,35vh);overflow:auto;overscroll-behavior:contain;
+    white-space:normal
+  }
+  .cm-completionInfo > .opt-completion-info{
+    max-inline-size:min(20rem,calc(100vw - 3rem));
+    font-family:var(--font-sans,var(--bs-body-font-family,var(--opt-interface-font,inherit)));
+    font-size:var(--font-size-02,.8125rem);font-weight:400;font-style:normal;
+    line-height:1.45;white-space:normal;overflow-wrap:anywhere;
+    text-align:start
+  }
+  .opt-completion-info > .opt-completion-info-signature{font-weight:500}
+  .opt-completion-info > :is(.opt-completion-info-description,.opt-completion-info-status){
+    margin-block-start:.3em;color:var(--bs-secondary-color,inherit);opacity:.8
+  }
   .cm-tooltip-autocomplete li[data-opt-completion]{display:flex!important;align-items:center;gap:0}
   .cm-tooltip-autocomplete li[data-opt-completion] .cm-completionLabel{flex:0 0 auto}
   .cm-tooltip-autocomplete li[data-opt-completion] .cm-completionDetail{

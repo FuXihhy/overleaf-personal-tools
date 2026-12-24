@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountCodexAssistant, type CodexPanelOptions, type CodexConversationPage } from '../src/codex/panel';
 import { renderAssistantMessage, safeMathSvg } from '../src/codex/message-renderer';
 import * as messageRenderer from '../src/codex/message-renderer';
+import { readRenderedSelection } from '../src/codex/clipboard';
 import type { QueuedPrompt } from '../src/codex/prompt-queue';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -38,6 +39,94 @@ describe('Codex Assistant in the Overleaf rail', () => {
     panel.destroy();
     panel = mountCodexAssistant({ projectId: 'project', getSettings: () => settings, onSend: send, onCancel: vi.fn(), onNewChat: vi.fn(async () => {}), ...extra });
   }
+
+  it('streams visible process separately and collapses it once final output begins', async () => {
+    nativeRail(); await flush(); panel.open(); panel.setBusy(true); panel.appendMessage('assistant', '');
+    panel.setAssistantResponse({text:'',activity:'Checking the source.\n\nThen compare \\(x^2\\).',activityStatus:'active'});
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const details = document.querySelector<HTMLDetailsElement>('.opt-codex-process')!;
+    const process = details.querySelector<HTMLElement>('.opt-codex-process-body')!;
+    const answer = document.querySelector<HTMLElement>('.opt-codex-message-body')!;
+    expect(details.open).toBe(true); expect(details.hidden).toBe(false);
+    expect(details.querySelector('summary')!.textContent).toBe('Thinking…');
+    expect(process.textContent).toContain('Checking the source'); expect(answer.hidden).toBe(true);
+    panel.setAssistantResponse({text:'The final answer.',activity:'Checking the source.',activityStatus:'completed'});
+    await new Promise(resolve => setTimeout(resolve, 120));
+    expect(details.open).toBe(false); expect(details.querySelector('summary')!.textContent).toBe('Completed');
+    expect(answer.textContent).toBe('The final answer.'); expect(answer.textContent).not.toContain('Checking');
+    details.querySelector('summary')!.click(); expect(details.open).toBe(true);
+    const preservedProcess = process.firstChild;
+    panel.setAssistantResponse({text:'The final answer. More detail.',activity:'Checking the source.',activityStatus:'completed'});
+    panel.setBusy(false);
+    expect(details.open).toBe(true); expect(process.firstChild).toBe(preservedProcess);
+    expect(answer.textContent).toBe('The final answer. More detail.');
+  });
+
+  it('restores collapsed history, preserves disclosure choices during polling, and labels interruptions', async () => {
+    nativeRail(); await flush(); panel.open();
+    const completed = {role:'assistant' as const,messageId:'turn:assistant',text:'Answer',activity:'Visible progress',activityStatus:'completed' as const};
+    panel.setMessages([completed]);
+    const details = document.querySelector<HTMLDetailsElement>('.opt-codex-process')!;
+    expect(details.open).toBe(false); details.querySelector('summary')!.click();
+    const process = details.querySelector('.opt-codex-process-body')!.firstChild;
+    panel.syncMessages([{...completed,text:'Answer updated'}]);
+    expect(document.querySelector('.opt-codex-process')).toBe(details); expect(details.open).toBe(true);
+    expect(details.querySelector('.opt-codex-process-body')!.firstChild).toBe(process);
+    panel.setMessages([{...completed,text:'',activityStatus:'interrupted'}]);
+    expect(document.querySelector('details.opt-codex-process summary')!.textContent).toBe('Stopped');
+    expect(document.querySelector<HTMLDetailsElement>('details.opt-codex-process')!.open).toBe(false);
+    document.documentElement.lang='zh'; panel.update();
+    expect(document.querySelector('details.opt-codex-process summary')!.textContent).toBe('已停止');
+    panel.syncMessages([{...completed}]);
+    expect(document.querySelector('details.opt-codex-process summary')!.textContent).toBe('已完成');
+  });
+
+  it('copies only the final answer and keeps old final-only replies free of empty process rows', async () => {
+    const writeText=vi.fn(async()=>{}); Object.defineProperty(navigator,'clipboard',{value:{writeText},configurable:true});
+    nativeRail(); await flush(); panel.open();
+    panel.setMessages([{role:'assistant',text:'Final \\(x\\)',activity:'Progress that is not the answer',activityStatus:'completed'}]);
+    document.querySelector<HTMLButtonElement>('.opt-codex-message-copy')!.click(); await flush();
+    expect(writeText).toHaveBeenCalledWith('Final \\(x\\)');
+    panel.setMessages([{role:'assistant',text:'Legacy final'}]);
+    expect(document.querySelector<HTMLElement>('.opt-codex-process')!.hidden).toBe(true);
+    expect(document.querySelector('.opt-codex-message-body')!.textContent).toBe('Legacy final');
+  });
+
+  it('quotes visible process and reopens its source without mixing it into the final answer', async () => {
+    nativeRail(); await flush(); panel.open();
+    panel.setMessages([{role:'assistant',messageId:'source',text:'Final answer',activity:'The visible source check.',activityStatus:'completed'}]);
+    const details=document.querySelector<HTMLDetailsElement>('.opt-codex-process')!; details.open=true;
+    await selectAnswerRange(contentsRange(details.querySelector('.opt-codex-process-body p')!));
+    document.querySelector<HTMLButtonElement>('.opt-codex-quote-selected')!.click();
+    expect(document.querySelector('.opt-codex-answer-quote')!.textContent).toContain('The visible source check.');
+    details.open=false;
+    document.querySelector<HTMLButtonElement>('.opt-codex-answer-quote .opt-codex-source-button')!.click(); await flush();
+    expect(details.open).toBe(true); expect(details.querySelector('.opt-codex-source-highlight')).not.toBeNull();
+    expect(document.querySelector('.opt-codex-message-body')!.textContent).toBe('Final answer');
+  });
+
+  it('keeps an upward reader in place as process collapses and final tokens arrive', async () => {
+    nativeRail(); await flush(); panel.open();
+    const transcript = document.querySelector<HTMLElement>('.opt-codex-messages')!;
+    let height=1400, top=0;
+    Object.defineProperties(transcript,{scrollHeight:{get:()=>height},clientHeight:{get:()=>400},scrollTop:{get:()=>top,set:(value:number)=>{top=Math.max(0,Math.min(value,height-400));}}});
+    panel.setMessages([{role:'assistant',text:'Earlier answer'},{role:'user',text:'Next'},{role:'assistant',text:'',activity:'Working',activityStatus:'active'}]);
+    transcript.dispatchEvent(new WheelEvent('wheel',{deltaY:-20}));top=180;transcript.dispatchEvent(new Event('scroll'));
+    height=1100;panel.setAssistantResponse({text:'Final answer',activity:'Working',activityStatus:'completed'});
+    expect(top).toBe(180);
+    panel.setAssistantResponse({text:'Final answer continues',activity:'Working',activityStatus:'completed'});
+    expect(top).toBe(180);
+    document.querySelector<HTMLButtonElement>('.opt-codex-latest')!.click();expect(top).toBe(700);
+  });
+
+  it('clears the quote action when polling removes its selected process message', async () => {
+    nativeRail(); await flush(); panel.open();
+    panel.setMessages([{role:'assistant',messageId:'source',text:'Answer',activity:'Visible progress',activityStatus:'completed'}]);
+    document.querySelector<HTMLDetailsElement>('.opt-codex-process')!.open=true;
+    await selectAnswerRange(contentsRange(document.querySelector('.opt-codex-process-body p')!));
+    const quote=document.querySelector<HTMLButtonElement>('.opt-codex-quote-selected')!;expect(quote.hidden).toBe(false);
+    panel.syncMessages([]);expect(quote.hidden).toBe(true);
+  });
 
   it('shows connection status beside send and keeps reconnect separate from the draft and submission', async () => {
     let finish!: () => void;
@@ -94,6 +183,79 @@ describe('Codex Assistant in the Overleaf rail', () => {
     expect(badge.dataset.tooltip).toContain('does not depend on the Codex desktop window');expect(badge.dataset.tooltip).toContain('did not run model inference');expect(badge.dataset.tooltip).toContain('Last checked:');
     settings.providerId='api';settings.providerName='Synthetic API';panel.update();panel.setConnection({state:'connected'});
     expect(badge.textContent).toBe('Synthetic API · Connected');expect(badge.dataset.tooltip).not.toContain('Codex CLI');
+  });
+  it('identifies project access in the localized connection tooltip without changing the badge or API details',async()=>{
+    nativeRail();await flush();panel.open();
+    const badge=document.querySelector<HTMLButtonElement>('.opt-codex-connection')!;
+    expect(badge.dataset.tooltip).toContain('Access mode · Project only');
+    settings.accessMode='research';panel.update();
+    expect(badge.dataset.tooltip).toContain('Access mode · Research');
+    expect(badge.textContent).toBe('Codex · Not checked');
+    settings.activeAccessMode='project';panel.update();
+    expect(badge.dataset.tooltip).toContain('Current turn · Project only\nNext turn · Research');
+    settings.activeAccessMode=undefined;
+    document.documentElement.lang='zh';settings.accessMode='full';panel.update();
+    expect(badge.dataset.tooltip).toContain('访问模式 · 完整 Codex');
+    settings.providerId='custom-api';panel.update();
+    expect(badge.dataset.tooltip).not.toContain('访问模式');
+  });
+  it.each(['project','research','full'] as const)('rejects synthetic sends, follow-ups and queue actions with the installed runtime (%s)',async accessMode=>{
+    vi.stubGlobal('chrome',{runtime:{id:'installed',getURL:(path:string)=>path,getManifest:()=>({manifest_version:3})}});
+    const onQueue=vi.fn(),onSteer=vi.fn(),onSteerQueued=vi.fn(),onResumeQueue=vi.fn(),onRemoveQueued=vi.fn();
+    settings.accessMode=accessMode;
+    remount({onQueue,onSteer,onSteerQueued,onResumeQueue,onRemoveQueued});
+    nativeRail();await flush();panel.open();
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;
+    const button=document.querySelector<HTMLButtonElement>('[aria-label="Send"]')!;
+    input.value='Injected question';input.dispatchEvent(new Event('input'));
+    const attempt=()=>{
+      button.click();
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+      input.form!.requestSubmit(button);
+      input.form!.dispatchEvent(new Event('submit',{cancelable:true}));
+    };
+    attempt();panel.setBusy(true);attempt();settings.busyMessageBehavior='steer';panel.setSteering(true);attempt();
+    const prompt={question:'Genuine draft',files:[],note:'',settings:{enabled:true,model:'',effort:'',instructions:'',contextMode:'selection' as const,accessMode}};
+    panel.setQueue([{id:'item',state:'queued',prompt}],true);
+    document.querySelectorAll<HTMLButtonElement>('.opt-codex-queue button').forEach(control=>control.click());
+    panel.setBusy(false);
+    document.querySelectorAll<HTMLButtonElement>('.opt-codex-queue button').forEach(control=>control.click());
+    await flush();
+    for(const callback of [send,onQueue,onSteer,onSteerQueued,onResumeQueue,onRemoveQueued])expect(callback).not.toHaveBeenCalled();
+  });
+  it('keeps a verified draft if the page overwrites the textarea before a genuine send',async()=>{
+    vi.stubGlobal('chrome',{runtime:{id:'installed',getURL:(path:string)=>path,getManifest:()=>({manifest_version:3})}});
+    settings.accessMode='research';remount({});nativeRail();await flush();panel.open();
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;
+    const button=document.querySelector<HTMLButtonElement>('[aria-label="Send"]')!;
+    // jsdom cannot generate trusted user interaction, so invoke the installed
+    // handler directly for these two browser-authorized actions.
+    input.value='Original question';input.oninput!({isTrusted:true} as InputEvent);
+    input.value='Replaced by page';input.dispatchEvent(new Event('input'));
+    const click=()=>button.onclick!({isTrusted:true,preventDefault:vi.fn()} as unknown as PointerEvent);
+    click();expect(send).not.toHaveBeenCalled();expect(input.value).toBe('Original question');
+    click();expect(send).toHaveBeenCalledExactlyOnceWith('Original question',undefined);
+  });
+  it('identifies an unavailable Desktop conversation separately from the service, cache and sign-in',async()=>{
+    settings.contextMode='project';remount({onReconnect:vi.fn()});nativeRail();await flush();panel.open();
+    const badge=document.querySelector<HTMLButtonElement>('.opt-codex-connection')!;
+    const checked={state:'connected' as const,connectionKind:'standalone' as const,projectReaderReady:true,desktopBlocked:true};
+    panel.setConnection(checked);
+    expect(badge.dataset.state).toBe('blocked');expect(badge.textContent).toBe('Codex · Desktop chat unavailable');
+    expect(badge.dataset.tooltip).toContain('Continue there');
+    expect(badge.getAttribute('aria-disabled')).toBe('false');
+    expect(document.querySelector('.opt-codex-connection-announcement')!.textContent).toBe(badge.textContent);
+    panel.setStatus('Newer warning');panel.setStatus('','Previous warning');
+    expect(document.querySelector('.opt-codex-status')!.textContent).toBe('Newer warning');
+    panel.setStatus('','Newer warning');expect(document.querySelector<HTMLElement>('.opt-codex-status')!.hidden).toBe(true);
+    panel.setConnection({...checked,state:'auth-required'});expect(badge.textContent).toBe('Codex · Sign in');
+    document.documentElement.lang='zh';panel.setConnection(checked);
+    expect(badge.textContent).toBe('Codex · 桌面对话暂不可用');expect(badge.dataset.tooltip).toContain('此对话正被占用');
+    panel.setCacheNotice('error');panel.setConnection({...checked,desktopBlocked:false});
+    expect(badge.textContent).toBe('Codex · 项目同步失败');
+    panel.setCacheNotice(null);panel.setConnection(checked);settings.providerId='api';settings.providerName='Other';panel.update();
+    expect(badge.textContent).toBe('Other · 未检查');expect(badge.dataset.tooltip).not.toContain('桌面');
+    expect(send).not.toHaveBeenCalled();
   });
   it('keeps project synchronization visibly blocked after dismissal or later successful connection checks',async()=>{
     settings.contextMode='project';remount({onReconnect:vi.fn()});nativeRail();await flush();panel.open();panel.setSelection(selection);
@@ -319,6 +481,41 @@ describe('Codex Assistant in the Overleaf rail', () => {
     expect(document.querySelector<HTMLElement>('.opt-codex-activity')!.hidden).toBe(false);
   });
 
+  it('ignores repeated empty manuscript selections while reading history', async () => {
+    nativeRail(); await flush(); panel.open();
+    panel.setMessages(Array.from({ length: 32 }, (_, i) => ({ role: 'assistant', text: 'Earlier reply ' + i })));
+    const transcript = document.querySelector<HTMLElement>('.opt-codex-messages')!;
+    transcript.dispatchEvent(new WheelEvent('wheel', { deltaY: -60 }));
+    const paragraph = transcript.querySelector('p:not(.opt-codex-empty)')!;
+    const measure = vi.spyOn(paragraph, 'getBoundingClientRect');
+    const role = transcript.querySelector('.opt-codex-role-name')!;
+    const originalRoleText = role.firstChild;
+    for (let i = 0; i < 20; i++) panel.clearSelection();
+    // The history poll can finish during typing without bringing new messages.
+    panel.setRemoteState('idle');
+    panel.setHistoryPaging({ hasOlder: false });
+    expect(measure).not.toHaveBeenCalled();
+    expect(role.firstChild).toBe(originalRoleText);
+  });
+
+  it('updates the draft reference locally and sends the latest occurrence and surrounding text', async () => {
+    nativeRail(); await flush(); panel.open();
+    panel.appendMessage('assistant', 'Earlier reply');
+    const role = document.querySelector('.opt-codex-role-name')!;
+    const originalRoleText = role.firstChild;
+    panel.setSelection(selection);
+    const moved = { ...selection, from: 41, to: 49, before: 'Second occurrence: ', after: '.' };
+    panel.setSelection(moved);
+    expect(role.firstChild).toBe(originalRoleText);
+    const input = document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;
+    input.focus();
+    input.value = 'Explain this occurrence';
+    input.form!.requestSubmit();
+    expect(send).not.toHaveBeenCalled();
+    input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    expect(send).toHaveBeenCalledExactlyOnceWith('Explain this occurrence', moved);
+  });
+
   it('keeps exact sent selection in the message and expands both draft and history quotes', async () => {
     nativeRail(); await flush(); panel.open(); panel.setSelection(selection);
     const expand = document.querySelector<HTMLButtonElement>('.opt-codex-selection-label')!;
@@ -354,6 +551,35 @@ describe('Codex Assistant in the Overleaf rail', () => {
     latest.click(); expect(top).toBe(750); expect(latest.hidden).toBe(true);
     height = 1200; panel.setAssistantText('A long answer with more output and another sentence. Done.');
     expect(top).toBe(800);
+  });
+
+  it('streams and hydrates a reply below the reading position without measuring or rewriting older replies', async () => {
+    nativeRail(); await flush(); panel.open();
+    const renderer = vi.spyOn(messageRenderer, 'renderAssistantMessage');
+    panel.setMessages(Array.from({ length: 32 }, (_, i) => ({ role: 'assistant', text: 'Earlier reply ' + i })));
+    panel.setBusy(true); panel.appendMessage('assistant', '');
+    const transcript = document.querySelector<HTMLElement>('.opt-codex-messages')!;
+    const active = transcript.querySelector<HTMLElement>('article:last-child')!;
+    const copy = active.querySelector<HTMLButtonElement>('.opt-codex-message-copy')!;
+    const role = transcript.querySelector<HTMLElement>('.opt-codex-role-name')!;
+    const previousLabel = role.firstChild;
+    vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 400));
+    vi.spyOn(active, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 1200, 300, 80));
+    const historyMeasurement = vi.spyOn(transcript.querySelector('.opt-codex-message-body p')!, 'getBoundingClientRect');
+    transcript.scrollTop = 280; transcript.dispatchEvent(new Event('scroll'));
+    transcript.dispatchEvent(new WheelEvent('wheel', { deltaY: -80 }));
+    expect(copy.disabled).toBe(true);
+
+    panel.setAssistantResponse({ text: 'The answer', activity: 'Reading', activityStatus: 'completed' });
+    await vi.waitFor(() => expect(active.querySelector('.opt-codex-message-body')!.textContent).toBe('The answer'));
+    for (const [target, , options] of renderer.mock.calls) {
+      if (active.contains(target)) options!.onLayout!(() => {});
+    }
+    expect(historyMeasurement).not.toHaveBeenCalled();
+    expect(role.firstChild).toBe(previousLabel);
+    expect(copy.disabled).toBe(false);
+    expect(transcript.scrollTop).toBe(280);
+    expect(document.querySelector<HTMLButtonElement>('.opt-codex-latest')!.hidden).toBe(false);
   });
 
   it('preserves a visible text anchor when asynchronous math above it gains height', async () => {
@@ -598,6 +824,87 @@ describe('Codex Assistant in the Overleaf rail', () => {
     panel.setAssistantText(source + '\nMore \\(y\\).');
     document.querySelector<HTMLButtonElement>('.opt-codex-message-copy')!.click(); await flush();
     expect(writeText).toHaveBeenLastCalledWith(source + '\nMore \\(y\\).');
+  });
+
+  it('copies just one fenced block from either end, preserving its literal source and whitespace', async () => {
+    const writeText = vi.fn(async (_value: string) => {}); vi.stubGlobal('navigator', { clipboard: { writeText } });
+    nativeRail(); await flush(); panel.open();
+    const latex = '\n  \\begin{tikzpicture}\n\t\\node {若 $i\\neq k$};  \n\n  \\end{tikzpicture}\n';
+    const other = '```latex\n  <tag> & text\n```';
+    const source = ['Before `inline`.', '``` latex title="body"', latex, '```', 'Between.', '~~~~md', other, '~~~~', 'After.'].join('\n');
+    panel.appendMessage('assistant', source);
+    const body = document.querySelector<HTMLElement>('.opt-codex-message-body')!;
+    const blocks = body.querySelectorAll<HTMLElement>('.opt-codex-code-block');
+    expect(blocks).toHaveLength(2);
+    expect(body.querySelectorAll('[aria-label="Copy code"]')).toHaveLength(4);
+    for (const [index, block] of [...blocks].entries()) {
+      const pre = block.querySelector('pre')!;
+      const code = index ? other : latex;
+      expect(pre.querySelector('button')).toBeNull();
+      expect(block.textContent).toBe(code);
+      expect(readRenderedSelection(body, contentsRange(block))).toBe(code);
+      for (const row of [pre.previousElementSibling, pre.nextElementSibling]) {
+        const control = row!.querySelector<HTMLButtonElement>('button')!;
+        expect(control.getAttribute('commandfor')).toBe(pre.id);
+        control.click(); await flush();
+        expect(writeText).toHaveBeenLastCalledWith(code);
+        expect(control.getAttribute('aria-label')).toBe('Copied');
+      }
+    }
+    expect(writeText).toHaveBeenCalledTimes(4);
+    document.querySelector<HTMLButtonElement>('.opt-codex-message-copy')!.click(); await flush();
+    expect(writeText).toHaveBeenLastCalledWith(source);
+  });
+
+  it('keeps code controls and scroll offset during streaming and copies the latest body only once', async () => {
+    const writeText = vi.fn(async (_value: string) => {}); vi.stubGlobal('navigator', { clipboard: { writeText } });
+    nativeRail(); await flush(); panel.open(); vi.useFakeTimers();
+    panel.appendMessage('assistant', '```latex\n  \\alpha');
+    const pre = document.querySelector('pre')!; pre.scrollLeft = 47;
+    const [top, bottom] = document.querySelectorAll<HTMLButtonElement>('.opt-codex-code-copy');
+    top.focus(); top.click(); await vi.advanceTimersByTimeAsync(300);
+    panel.setAssistantText('```latex\n  \\alpha\n  \\beta\n```\nDone.');
+    expect(document.activeElement).toBe(top);
+    expect(document.querySelector('pre')!.scrollLeft).toBe(47);
+    expect(top.dataset.copied).toBe('true');
+    top.click(); await vi.advanceTimersByTimeAsync(300);
+    bottom.click(); await vi.advanceTimersByTimeAsync(1000);
+    expect(writeText.mock.calls.flat()).toEqual(['  \\alpha', '  \\alpha\n  \\beta', '  \\alpha\n  \\beta']);
+    expect(top.dataset.copied).toBe('true');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(top.getAttribute('aria-label')).toBe('Copy code');
+    expect(bottom.getAttribute('aria-describedby')).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(bottom.getAttribute('aria-label')).toBe('Copy code');
+    expect(document.querySelector('.opt-codex-copy-notice')!.textContent).toBe('');
+  });
+
+  it('localizes restored code controls and excludes inline, empty and user code', async () => {
+    const writeText = vi.fn(async () => {}); vi.stubGlobal('navigator', { clipboard: { writeText } });
+    nativeRail(); await flush(); panel.open();
+    panel.setMessages([{role:'user',text:'```\nuser\n```'}, {role:'assistant',text:'`inline`\n```\n```',activity:'```\nprocess\n```'}]);
+    document.documentElement.lang = 'zh-CN'; await flush();
+    expect(document.querySelectorAll('.opt-codex-code-copy')).toHaveLength(2);
+    const control = document.querySelector<HTMLButtonElement>('.opt-codex-process-body [aria-label="复制代码"]')!;
+    control.click(); await flush();
+    expect(writeText).toHaveBeenCalledWith('process');
+    expect(control.getAttribute('aria-label')).toBe('已复制');
+  });
+
+  it('reports a failed code copy locally and allows immediate retry without clearing conversation warnings', async () => {
+    const writeText = vi.fn(async () => {}).mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    nativeRail(); await flush(); panel.open();
+    panel.appendMessage('assistant', '```latex\n\\beta\n```');
+    panel.setStatus('Keep this warning');
+    const control = document.querySelector<HTMLButtonElement>('.opt-codex-code-copy')!;
+    control.click(); await flush();
+    expect(document.querySelector('[role=tooltip]')!.textContent).toContain('Unable to copy');
+    expect(control.disabled).toBe(false);
+    control.click(); await flush();
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(control.getAttribute('aria-label')).toBe('Copied');
+    expect(document.querySelector('.opt-codex-status')!.textContent).toBe('Keep this warning');
   });
 
   it('leaves formula hover, focus, context menu and clicks alone by default', async () => {
@@ -952,6 +1259,86 @@ describe('Codex Assistant in the Overleaf rail', () => {
     document.documentElement.lang = 'zh'; await flush();
     const control = draft.querySelector<HTMLButtonElement>('.opt-codex-source-button')!; expect(control.getAttribute('aria-label')).toBe('回到引用位置'); control.focus();
     expect(document.querySelector('.opt-codex-tooltip')!.textContent).toBe('回到引用位置');
+  });
+
+  it.each(['The quoted passage is no longer present in this file.', 'The original file was removed.', 'Several passages match the quotation.'])('dismisses source failures without losing the quote and reopens on a new attempt: %s', async error => {
+    remount({onRevealSource:async()=>{throw new Error(error);}});nativeRail();await flush();panel.open();panel.setSelection(selection);
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;input.value='Keep this draft';input.setSelectionRange(2,6);
+    const reveal=document.querySelector<HTMLButtonElement>('.opt-codex-selection .opt-codex-source-button')!;
+    reveal.click();await flush();
+    const notice=document.querySelector<HTMLElement>('.opt-codex-source-notice')!,dismiss=notice.querySelector<HTMLButtonElement>('button')!;
+    expect(notice.hidden).toBe(false);expect(notice.textContent).toBe(error);expect(dismiss.type).toBe('button');
+    dismiss.focus();expect(dismiss.getAttribute('aria-label')).toBe('Dismiss this notice');dismiss.click();
+    expect(notice.hidden).toBe(true);expect(document.activeElement).toBe(input);expect(input.value).toBe('Keep this draft');
+    expect(input.selectionStart).toBe(2);expect(input.selectionEnd).toBe(6);
+    expect(document.querySelector('.opt-codex-selection-source')!.textContent).toBe(selection.text);
+    panel.update();panel.setStatus('Unrelated status');document.documentElement.lang='zh';panel.update();
+    expect(notice.hidden).toBe(true);expect(dismiss.getAttribute('aria-label')).toBe('关闭本次提示');expect(send).not.toHaveBeenCalled();
+    reveal.click();await flush();expect(notice.hidden).toBe(false);
+  });
+
+  it('lets answer-source missing and ambiguous notices close without removing the answer citation',async()=>{
+    nativeRail();await flush();panel.open();
+    panel.setMessages([{role:'user',text:'Question',answerQuote:{messageId:'missing',text:'Quoted answer'}}]);
+    const reveal=document.querySelector<HTMLButtonElement>('.opt-codex-message-selection .opt-codex-source-button')!;
+    reveal.click();await flush();
+    const notice=document.querySelector<HTMLElement>('.opt-codex-source-notice')!;
+    expect(notice.textContent).toContain('no longer available');notice.querySelector<HTMLButtonElement>('button')!.click();
+    panel.update();expect(notice.hidden).toBe(true);expect(document.querySelector('.opt-codex-message-selection')).not.toBeNull();
+    reveal.click();await flush();expect(notice.hidden).toBe(false);
+  });
+
+  it('dismisses general status through repeated updates but reports a new failure or explicit retry',async()=>{
+    send.mockRejectedValue(new Error('Connection unavailable'));
+    nativeRail();await flush();panel.open();
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;input.value='Retain my question';
+    const submit=document.querySelector<HTMLButtonElement>('[aria-label=Send]')!;input.dispatchEvent(new Event('input'));submit.click();await flush();
+    const status=document.querySelector<HTMLElement>('.opt-codex-status')!,dismiss=status.querySelector<HTMLButtonElement>('button')!;
+    expect(status.textContent).toBe('Connection unavailable');dismiss.click();
+    panel.setStatus('Connection unavailable');panel.update();expect(status.hidden).toBe(true);expect(input.value).toBe('Retain my question');
+    submit.click();await flush();expect(status.hidden).toBe(false);expect(send).toHaveBeenCalledTimes(2);
+    dismiss.click();panel.setStatus('Different failure');expect(status.hidden).toBe(false);
+    dismiss.click();panel.setStatus('');panel.setStatus('Different failure');expect(status.hidden).toBe(false);
+  });
+
+  it('does not resurrect a dismissed error after successful copy or position changes',async()=>{
+    const writeText=vi.fn(async()=>{});Object.defineProperty(navigator,'clipboard',{value:{writeText},configurable:true});
+    remount({onPositionChange:async()=>{}});nativeRail();await flush();panel.open();panel.appendMessage('assistant','Answer');
+    const notice=document.querySelector<HTMLElement>('.opt-codex-status')!;
+    panel.setStatus('Old connection error');notice.querySelector<HTMLButtonElement>('button')!.click();
+    document.querySelector<HTMLButtonElement>('.opt-codex-message-copy')!.click();await flush();panel.update();
+    expect(writeText).toHaveBeenCalledWith('Answer');expect(notice.hidden).toBe(true);
+    panel.setStatus('Old position error');notice.querySelector<HTMLButtonElement>('button')!.click();
+    document.querySelector<HTMLButtonElement>('[aria-label="Move panel to the right"]')!.click();await flush();panel.update();
+    expect(notice.hidden).toBe(true);expect(notice.textContent).toBe('');
+  });
+
+  it('hides remote notices without releasing locks, and keeps dismissal through polling and language changes',async()=>{
+    const queue=vi.fn(async()=>{});remount({onQueue:queue});nativeRail();await flush();panel.open();panel.setSelection(selection);
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;input.value='Draft';input.dispatchEvent(new Event('input'));
+    panel.setRemoteState('unknown',true);
+    const notice=document.querySelector<HTMLElement>('.opt-codex-remote-status')!,dismiss=notice.querySelector<HTMLButtonElement>('button')!;
+    dismiss.click();panel.setRemoteState('unknown',true);document.documentElement.lang='zh';panel.update();
+    expect(notice.hidden).toBe(true);expect(document.querySelector<HTMLButtonElement>('[aria-label="发送"]')!.disabled).toBe(true);
+    expect(input.value).toBe('Draft');expect(document.querySelector('.opt-codex-selection-source')!.textContent).toBe(selection.text);
+    expect(send).not.toHaveBeenCalled();expect(queue).not.toHaveBeenCalled();
+    panel.setRemoteState('unknown',false);expect(notice.hidden).toBe(false);
+    dismiss.click();panel.setRemoteState('idle');panel.setRemoteState('unknown',false);expect(notice.hidden).toBe(false);
+    panel.setRemoteState('idle');expect(document.querySelector<HTMLButtonElement>('[aria-label="发送"]')!.disabled).toBe(false);
+  });
+
+  it('preserves the reading anchor when a source notice is dismissed',async()=>{
+    remount({onRevealSource:async()=>{throw new Error('Missing passage');}});nativeRail();await flush();panel.open();panel.setSelection(selection);
+    const transcript=document.querySelector<HTMLElement>('.opt-codex-messages')!,notice=document.querySelector<HTMLElement>('.opt-codex-source-notice')!;
+    let top=0;const height=()=>notice.hidden?400:320;
+    Object.defineProperties(transcript,{scrollHeight:{get:()=>1000},clientHeight:{get:height},scrollTop:{get:()=>top,set:(value:number)=>{top=Math.max(0,Math.min(value,1000-height()));}}});
+    vi.spyOn(transcript,'getBoundingClientRect').mockImplementation(()=>new DOMRect(0,0,300,height()));
+    panel.appendMessage('assistant','Keep reading this paragraph.');
+    const paragraph=document.querySelector<HTMLElement>('[data-role=assistant] p')!;
+    vi.spyOn(paragraph,'getBoundingClientRect').mockImplementation(()=>new DOMRect(0,280-top,300,40));
+    transcript.dispatchEvent(new WheelEvent('wheel',{deltaY:-50}));top=250;transcript.dispatchEvent(new Event('scroll'));
+    document.querySelector<HTMLButtonElement>('.opt-codex-selection .opt-codex-source-button')!.click();await flush();
+    notice.querySelector<HTMLButtonElement>('button')!.click();expect(top).toBe(250);expect(notice.hidden).toBe(true);
   });
 
   it('reports source navigation failures without removing the manuscript citation', async () => {

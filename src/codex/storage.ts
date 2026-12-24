@@ -1,5 +1,6 @@
-import { DEFAULT_CODEX_SETTINGS, record, validateCodexSettings, type CodexSettings, type CodexMessage } from './types';
+import { DEFAULT_CODEX_SETTINGS, codexAccessMode, record, validateCodexSettings, type CodexAccessMode, type CodexSettings, type CodexMessage } from './types';
 import { retryRuntimeRead } from '../runtime-connection';
+import { getLocale } from '../i18n';
 
 export const codexStorageKey = (projectId: string, accountId?: string, providerId?: string) => `codex:${accountId || 'unidentified'}:${projectId}${providerId ? `:api:${providerId}` : ''}`;
 export type CodexPanelPosition = 'left' | 'right';
@@ -8,6 +9,7 @@ export interface CodexDefaults {
   settings: Omit<CodexSettings, 'instructions'>;
   panelPosition: CodexPanelPosition;
   busyMessageBehavior: CodexBusyMessageBehavior;
+  askForTitle: boolean;
   clickToCopy: boolean;
   copyToast: boolean;
 }
@@ -33,6 +35,7 @@ export async function saveCodexDefaults(accountId: string | undefined, preferenc
     settings,
     panelPosition: preferences.panelPosition === 'right' ? 'right' : 'left',
     busyMessageBehavior: preferences.busyMessageBehavior === 'steer' ? 'steer' : 'queue',
+    askForTitle: preferences.askForTitle === true,
     clickToCopy: preferences.clickToCopy === true,
     copyToast: preferences.copyToast === true,
   };
@@ -56,6 +59,12 @@ export async function saveCodexBusyMessageBehavior(projectId: string, accountId:
 // Browser-only interaction preference; never part of model instructions or
 // the native Codex settings payload. Unset values stay opt-in unless the user
 // explicitly includes this preference in their account's saved defaults.
+export async function loadCodexAskForTitle(projectId: string, accountId?: string): Promise<boolean> {
+  return await loadPreference(projectId, accountId, ':ask-for-title', 'askForTitle') === true;
+}
+export async function saveCodexAskForTitle(projectId: string, accountId: string | undefined, enabled: boolean): Promise<void> {
+  await chrome.storage.local.set({ [codexStorageKey(projectId, accountId) + ':ask-for-title']: enabled === true });
+}
 export async function loadCodexClickToCopy(projectId: string, accountId?: string): Promise<boolean> {
   return await loadPreference(projectId, accountId, ':click-to-copy', 'clickToCopy') === true;
 }
@@ -79,8 +88,18 @@ export async function loadCodexSettings(projectId: string, accountId?: string): 
   // Also enforce the project-only boundary when reading modified/legacy data.
   return { ...settings, instructions: '' };
 }
-export async function saveCodexSettings(projectId: string, accountId: string | undefined, settings: CodexSettings): Promise<void> {
-  await chrome.storage.local.set({ [codexStorageKey(projectId, accountId) + ':settings']: validateCodexSettings(settings) });
+export async function saveCodexSettings(projectId: string, accountId: string | undefined, settings: CodexSettings, expectedAccessMode?: CodexAccessMode): Promise<void> {
+  const next = validateCodexSettings(settings);
+  // A stale tab editing unrelated preferences must not silently restore a more
+  // permissive mode after the user has reduced access elsewhere.
+  if (expectedAccessMode !== undefined) {
+    const saved = codexAccessMode(await loadCodexSettings(projectId, accountId));
+    if (saved !== expectedAccessMode && saved !== codexAccessMode(next)) {
+      throw new Error(getLocale() === 'zh' ? '另一个页面更改了访问模式。请核对该设置，保留草稿后再刷新页面。'
+        : 'Another tab changed the access mode. Review that setting and keep a copy of your draft before refreshing.');
+    }
+  }
+  await chrome.storage.local.set({ [codexStorageKey(projectId, accountId) + ':settings']: next });
 }
 // Bounded display history stays in this browser profile (never Chrome sync).
 // Codex owns the full conversation. Account identity is required for persistence.
@@ -93,7 +112,7 @@ export async function loadCodexMessages(projectId: string, accountId?: string, p
 export async function saveCodexMessages(projectId: string, accountId: string | undefined, messages: CodexMessage[], providerId?: string): Promise<void> {
   if (!accountId) return;
   const budget = 350_000, messageLimit = 60;
-  const size = (message: CodexMessage) => message.text.length + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0);
+  const size = (message: CodexMessage) => message.text.length + (message.activity?.length ?? 0) + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0);
   const turns: CodexMessage[][] = [];
   for (const message of messages) {
     if (message.role === 'user') turns.push([message]);
@@ -107,18 +126,22 @@ export async function saveCodexMessages(projectId: string, accountId: string | u
       // answer is excerpted; Codex retains its own complete conversation.
       const question = turn[0], answers = turn.slice(1).slice(-(messageLimit - 1));
       const marker = '\n\n[Display history excerpt / 面板历史节选：此回答超出保存上限，后续内容未保存。]';
+      const minimum = (answer: CodexMessage) => Math.min(answer.text.length, marker.length) + Math.min(answer.activity?.length ?? 0, marker.length);
+      const excerptText = (value: string, available: number) => {
+        if (value.length <= available) return value;
+        let end = available - marker.length;
+        if (end > 0 && /[\uD800-\uDBFF]/.test(value[end - 1])) end--;
+        return value.slice(0, end) + marker;
+      };
       let remaining = budget - size(question);
-      if (remaining < answers.length * marker.length) throw new Error('The quoted question exceeds the display-history budget.');
+      if (remaining < answers.reduce((sum, answer) => sum + minimum(answer), 0)) throw new Error('The quoted question exceeds the display-history budget.');
       candidate = [question];
       for (let i = 0; i < answers.length; i++) {
-        const answer = answers[i], available = remaining - (answers.length - i - 1) * marker.length;
-        let text = answer.text;
-        if (text.length > available) {
-          let end = available - marker.length;
-          if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-          text = text.slice(0, end) + marker;
-        }
-        const excerpt: CodexMessage = { role: 'assistant', text };
+        const answer = answers[i], available = remaining - answers.slice(i + 1).reduce((sum, value) => sum + minimum(value), 0);
+        // Preserve the final answer first, while reserving an explicit excerpt
+        // marker for commentary. The channels stay separate even at the limit.
+        const text = excerptText(answer.text, available - Math.min(answer.activity?.length ?? 0, marker.length));
+        const excerpt: CodexMessage = { ...answer, text, ...(answer.activity !== undefined ? { activity: excerptText(answer.activity, available - text.length) } : {}) };
         candidate.push(excerpt); remaining -= size(excerpt);
       }
       turnSize = candidate.reduce((sum, message) => sum + size(message), 0);

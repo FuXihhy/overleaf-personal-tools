@@ -2,7 +2,9 @@
  * the real Selection intact and paint the existing formula wrapper instead. */
 export const mathFeedbackStyles = `
 #opt-codex-panel .opt-codex-message-body::selection,
-#opt-codex-panel .opt-codex-message-body ::selection { background:Highlight; color:HighlightText; }
+#opt-codex-panel .opt-codex-message-body ::selection,
+#opt-codex-panel .opt-codex-process-body::selection,
+#opt-codex-panel .opt-codex-process-body ::selection { background:Highlight; color:HighlightText; }
 #opt-codex-panel .opt-codex-math[data-selected=true] { background:Highlight; color:HighlightText; box-shadow:none; border-radius:0; }
 #opt-codex-panel .opt-codex-copy-toast { position:fixed; inset:auto; margin:0; width:max-content; max-width:min(220px,calc(100vw - 16px)); padding:4px 8px; border:1px solid var(--opt-codex-border,#354252); border-radius:5px; background:var(--opt-codex-bg,#202a35); color:var(--opt-codex-fg,#f1f3f5); font:inherit; font-size:12px; line-height:18px; box-shadow:0 1px 5px #0002; pointer-events:none; user-select:none; opacity:0; transition:opacity 100ms,display 100ms allow-discrete,overlay 100ms allow-discrete; }
 #opt-codex-panel .opt-codex-copy-toast:popover-open,

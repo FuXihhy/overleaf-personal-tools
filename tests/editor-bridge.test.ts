@@ -6,6 +6,7 @@ import { autocompletion, CompletionContext, type CompletionSource } from '@codem
 import { history, undo } from '@codemirror/commands';
 import { isCodexSelection, type CodexSelection } from '../src/codex/types';
 import { createEditorConnection } from '../src/overleaf/editor-connection';
+import { macroToCommand, parseTex } from '../src/core/parser';
 
 let view: EditorView | undefined;
 const events: any[] = [];
@@ -819,6 +820,29 @@ describe('CodeMirror editor bridge', () => {
     expect(result?.options.map(option => option.label)).toContain('\\pdv');
     expect(result?.options.find(option => option.label === '\\RR')?.detail).toBe('custom.sty');
     expect(events.some(event => event.type === 'ready')).toBe(true);
+  });
+  it('lazily supplies compact macro information without shortening inserted defaults or changing Tab and undo', async () => {
+    const defaultValue = 'longDefault'.repeat(70);
+    const body = '\\mathrm{' + 'definition'.repeat(200) + '}';
+    const event = parseTex(`\\newcommand\\custom[2][${defaultValue}]{${body}}`, 'macros.sty').events[0];
+    if (event.type !== 'macro') throw new Error('Expected a parsed macro');
+    const command = macroToCommand(event.macro);
+    window.dispatchEvent(new CustomEvent('opt:configuration', { detail: JSON.stringify({ settings: { completion: true, preview: true }, commands: [command] }) }));
+    const v = await makeView('\\c');
+    const result = await source(v)(new CompletionContext(v.state, 2, true));
+    const option = result!.options.find(item => item.label === '\\custom')!;
+    expect(option.info).toBeTypeOf('function');
+    const info = await (option.info as Function)(option) as HTMLElement;
+    expect(info.className).toBe('opt-completion-info');
+    expect(info.querySelector('.opt-completion-info-signature')!.textContent!.length).toBeLessThanOrEqual(120);
+    expect(info.querySelector('.opt-completion-info-description')!.textContent!.length).toBeLessThanOrEqual(200);
+    expect(command.description).toBe(body); expect(event.macro.body).toBe(body);
+    (option.apply as Function)(v, option, 0, 2);
+    expect(v.state.doc.toString()).toBe('\\custom[' + defaultValue + ']{arg}');
+    expect(v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to)).toBe(defaultValue);
+    v.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+    expect(v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to)).toBe('arg');
+    expect(undo(v)).toBe(true); expect(v.state.doc.toString()).toBe('\\c');
   });
   it('inserts a parameter template, advances Tab, and supports ordinary undo', async () => {
     configure(); const v = await makeView('\\p');

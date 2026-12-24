@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from test_codex_host import host, FakeServer, Messages, request
+from test_codex_host import host, FakeServer, Messages, request, THREAD, PROJECT
 
 
 class ConnectionStatusTests(unittest.TestCase):
@@ -53,6 +53,71 @@ class ConnectionStatusTests(unittest.TestCase):
     def status(self):
         self.native.handle({'id': 'status', 'version': 1, 'op': 'status'})
         return self.messages.wait('status', 'status')
+
+    def project_status(self, identifier='scoped', **overrides):
+        data = dict(id=identifier, version=1, op='status', projectId=PROJECT, accountId=request()['accountId'])
+        self.native.handle(dict(data, **overrides))
+        return self.messages.wait('status', identifier)
+
+    def test_project_check_only_observes_a_registered_chat_in_its_own_scope(self):
+        with mock.patch.object(host, 'writer_is_busy') as busy:
+            self.assertNotIn('conversationRoute', self.project_status())
+            self.assertFalse((self.native.store.root / 'history.sqlite3').exists())
+            self.native.store.write(request(), THREAD)
+            self.assertNotIn('conversationRoute', self.project_status('other', accountId='account-two'))
+            self.assertNotIn('conversationRoute', self.project_status('another', projectId='a' * 24))
+            busy.assert_not_called()
+        self.assertEqual(self.native.store.read(request()), THREAD)
+
+    def test_blocked_chat_preserves_local_health_without_a_resume_or_model_call(self):
+        self.native.store.write(request(), THREAD)
+        self.native.desktop_factory = mock.Mock(side_effect=host.DesktopUnavailable('refused'))
+        with mock.patch.object(host, 'writer_is_busy', return_value=True) as busy:
+            result = self.project_status()
+        self.assertEqual(result['conversationId'], THREAD)
+        self.assertEqual(result['conversationRoute'], 'blocked')
+        self.assertIn('handoff is unavailable', result['message'])
+        self.assertTrue(result['authenticated'] and result['available'] and result['projectReaderReady'])
+        self.assertEqual(result['models'][0]['id'], 'test-model')
+        busy.assert_called_with(THREAD)
+        self.assertEqual([m for m, _ in self.servers[0].calls], ['account/read', 'model/list', 'mcpServerStatus/list'])
+        self.assertEqual(self.native.store.read(request()), THREAD)
+
+    def test_unlocked_and_unknown_routes_do_not_require_desktop(self):
+        self.native.store.write(request(), THREAD)
+        self.native.desktop_factory = mock.Mock()
+        for value, expected in [(False, 'unlocked'), (None, 'unknown')]:
+            with mock.patch.object(host, 'writer_is_busy', return_value=value):
+                self.assertEqual(self.project_status(expected)['conversationRoute'], expected)
+        self.native.desktop_factory.assert_not_called()
+
+    def test_compatible_owner_discovery_is_bounded_and_does_not_follow(self):
+        self.native.store.write(request(), THREAD)
+        ipc = mock.Mock()
+        self.native.desktop_factory = mock.Mock(return_value=ipc)
+        with mock.patch.object(host, 'writer_is_busy', return_value=True):
+            self.assertEqual(self.project_status()['conversationRoute'], 'desktop')
+        self.assertEqual(ipc.method_calls, [mock.call.discover_owner(THREAD, budget=1.5), mock.call.close()])
+
+    def test_writer_release_during_discovery_does_not_report_stale_contention(self):
+        self.native.store.write(request(), THREAD)
+        ipc = mock.Mock()
+        ipc.discover_owner.return_value = None
+        self.native.desktop_factory = mock.Mock(return_value=ipc)
+        with mock.patch.object(host, 'writer_is_busy', side_effect=[True, False]):
+            self.assertEqual(self.project_status()['conversationRoute'], 'unlocked')
+        ipc.close.assert_called_once()
+
+    def test_slow_owner_does_not_prove_blockage_or_take_down_local_status(self):
+        self.native.store.write(request(), THREAD)
+        ipc = mock.Mock()
+        ipc.discover_owner.side_effect = host.DesktopIPCError('Desktop coordination timed out.')
+        self.native.desktop_factory = mock.Mock(return_value=ipc)
+        with mock.patch.object(host, 'writer_is_busy', return_value=True):
+            result = self.project_status()
+        self.assertEqual(result['conversationRoute'], 'unknown')
+        self.assertTrue(result['authenticated'] and result['models'])
+        ipc.close.assert_called_once()
 
     def test_routing_timeout_rebuilds_once_and_returns_fresh_catalogue(self):
         self.effects = [self.routing_error(), None]

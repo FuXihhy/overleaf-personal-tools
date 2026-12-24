@@ -29,6 +29,57 @@ host = module("host", DIRECTORY / "host.py")
 installer = module("installer", DIRECTORY / "install.py")
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'Personal Tools macOS integration')
+class PersonalToolsPreferences(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.source = self.home / 'Desktop/Code/Personal Tools/Projects/Overleaf'
+        self.source.mkdir(parents=True)
+        info = self.source.stat()
+        identity = {'device': info.st_dev, 'inode': info.st_ino}
+        root = self.home / 'Library/Application Support/Personal Tools/ProjectLibrary'
+        self.active = root / '已安装/overleaf'
+        self.data = root / '数据/overleaf'
+        self.active.mkdir(parents=True)
+        self.data.mkdir(parents=True)
+        manifest = {'id':'overleaf','runtime':'local-web'}
+        self.receipt = dict(manifest=manifest, owner='owner-1', sourcePath=str(self.source), sourceIdentity=identity)
+        (self.active / '.receipt.json').write_text(json.dumps(self.receipt))
+        (self.active / 'personal-tools.json').write_text(json.dumps(manifest))
+        (self.data / '.owner.json').write_text(json.dumps(dict(id='overleaf',owner='owner-1',source=identity)))
+        self.project = 'a' * 24
+        self.file = self.data / 'settings.json'
+        self.file.write_text(json.dumps(dict(defaults=dict(completion=False,other='private'),
+            projects={self.project:dict(previewEngine='tex',preview=False),'b'*24:dict(texCompiler='lualatex')})))
+
+    def test_real_native_protocol_only_returns_the_current_project_and_never_runs_tex(self):
+        msg = json.dumps(dict(version=1,id='test',op='personal-tools-settings',projectId=self.project)).encode()
+        output = subprocess.run([sys.executable,DIRECTORY/'host.py'],input=struct.pack('=I',len(msg))+msg,
+                                env=dict(os.environ,HOME=str(self.home)),capture_output=True,check=True,timeout=5)
+        self.assertEqual(host.read_message(io.BytesIO(output.stdout)),dict(id='test',preferences={
+            'defaults':{'completion':False},'project':{'previewEngine':'tex','preview':False}}))
+
+    def test_archive_untrusted_source_and_data_owner_disable_overrides(self):
+        moved = self.active.with_name('archived')
+        self.active.rename(moved)
+        self.assertEqual(host.personal_tools_settings(self.project,self.home),{})
+        moved.rename(self.active)
+        (self.active/'.receipt.json').write_text(json.dumps(dict(self.receipt,sourcePath='/elsewhere')))
+        self.assertEqual(host.personal_tools_settings(self.project,self.home),{})
+        (self.active/'.receipt.json').write_text(json.dumps(self.receipt))
+        (self.data/'.owner.json').write_text('{}')
+        self.assertEqual(host.personal_tools_settings(self.project,self.home),{})
+
+    def test_symlink_and_bad_project_id_do_not_expose_data(self):
+        original = self.file.with_name('other.json')
+        self.file.rename(original)
+        self.file.symlink_to(original)
+        self.assertEqual(host.personal_tools_settings(self.project,self.home),{})
+        self.assertEqual(host.personal_tools_settings('../elsewhere',self.home),{})
+
+
 def request(source, compiler="pdflatex", files=None):
     return {"op": "render", "version": 1, "id": "synthetic-test", "compiler": compiler,
             "document": {"entryPath": "preview.tex", "files": [{"path": "preview.tex", "content": source}] + (files or []), "diagnostics": []}}

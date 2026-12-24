@@ -43,4 +43,17 @@ describe('supported package completion/rendering contract', () => {
     expect([...result.svg.matchAll(/data-mml-node="mtr"/g)]).toHaveLength(2);
     expect([...result.svg.matchAll(/data-mml-node="mtd"/g)]).toHaveLength(4);
   });
+  it.each([
+    String.raw`\Tr_{\delta=0}.`,
+    String.raw`\tr(A)+\Tr_{\mathcal H}(B)`,
+    String.raw`\pdv[2]{f}{x}+\qty(\frac{a}{b})`,
+    String.raw`\bra{\phi}A\ket{\psi}`,
+  ])('renders physics-only expressions without any custom macro: %s', async expression => {
+    const index = enrichIndex({ ...emptyIndex(), packages: [{ name: 'physics', options: [], source: 'main.tex' }] });
+    expect(index.macros).toEqual([]);
+    const result = await renderFormula(expression, index, false);
+    expect(result.svg).toContain('<svg');
+    expect(result.diagnostics).toEqual([]);
+    expect(result.svg).not.toContain('data-mml-node="merror"');
+  });
 });

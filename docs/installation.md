@@ -55,7 +55,7 @@ pnpm build
 /usr/bin/python3 native/install_codex.py --install
 ```
 
-这会保留已有绑定；首次安装且没有绑定时，使用 helper 的私有数据目录作为新会话工作目录。安装器会注册专用 Chrome host 和只读 `overleaf_project` MCP reader。首次安装或 reader 更新后，正常退出并重新打开一次 Codex，再在 Chrome 重新加载扩展并刷新 Overleaf。
+这会保留已有绑定。首次安装且没有绑定时，只读模式使用助手私有目录，完整 Codex 使用单独的项目工作目录。安装器会注册专用 Chrome host 和只读 `overleaf_project` MCP reader。首次安装或 reader 更新后，正常退出并重新打开一次 Codex，再在 Chrome 重新加载扩展并刷新 Overleaf。
 
 ### 只使用自己的 API
 
@@ -135,6 +135,8 @@ Windows 使用 AppContainer + Job Object 隔离编译，安装位置和详细机
 
 ## 5. 更新
 
+0.12.27 的三种访问模式需要同时更新扩展和 Codex 本机助手。从 0.12.26 升级无需重新注册项目读取器或重启 Codex。原有项目首次升级保持「仅限项目」。详见[访问模式](usage.md#访问模式)。
+
 先等待当前回答结束，保存未发送草稿。更新源码或获取同版本发布包；从源码安装的用户重新运行 `pnpm install --frozen-lockfile`、`pnpm build`。
 
 - macOS：需要更新助手时重跑 `native/install_codex.py --install`；API-only 用户继续加 `--api-only`。使用本机 TeX 时重跑 `native/install.py --install`。均使用前述 `/usr/bin/python3`。
@@ -175,6 +177,7 @@ python -X utf8 native/install.py --uninstall
 | Service Worker 显示“不活动” | 空闲休眠是正常状态；以实际连接结果判断，不据此反复重装 |
 | 找不到 Native Messaging host | 用相同系统用户重跑对应安装器；检查固定 ID；Windows 确认安装时的 Python 没有移动 |
 | 后台已检查，但缓存同步失败 | 等 Overleaf 保存，点 Sync project cache 并按源码错误处理；后台健康与源码同步是两项检查 |
+| 本机后台可用，但桌面对话暂不可用 | 其他 Codex 客户端仍占用此聊天且无法转交消息。可在那里续聊，或在其他任务完成后完全退出占用方，回到 Overleaf 检查连接并重试原聊天 |
 | reader 更新后桌面仍读不到项目 | 正常退出并重新打开 Codex；桌面读取的是同步过的版本，不会在网页关闭后自行抓取 |
 | 工作区找不到或聊天未出现在桌面项目下 | 确认目录已在 Codex 添加为项目；桌面侧栏归类另用 Move 检查，不猜填项目 ID |
 | 公式有 MathJax 草稿但没有 TeX 图像 | 查看所选 TeX 后端状态与错误；草稿不代表编译成功；检查宏包、依赖与沙盒 |

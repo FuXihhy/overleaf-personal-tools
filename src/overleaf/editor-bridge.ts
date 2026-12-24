@@ -1,6 +1,7 @@
 import type { CommandEntry, Settings } from '../core/types';
 import { isCodexSelection, sourcePath } from '../codex/types';
 import { expandSnippet } from './snippet';
+import { createCompletionInfo } from './completion-info';
 import { mountVisualMathBridge } from './visual-math-bridge';
 import { resolveSourceLocation } from './source-location';
 import { selectedSourcePath, sourceTabPath, sourceTabs, sourceTreeEntity, sourceTreeItems, sourceTreePath } from './source-path';
@@ -526,7 +527,7 @@ function completionSource(context: any) {
       label: '\\' + command.name,
       type: 'function',
       detail: command.source,
-      info: [command.signature, command.description, command.preview === 'unsupported' ? '此命令暂不支持公式预览' : ''].filter(Boolean).join('\n'),
+      info: () => createCompletionInfo(command, context.view?.dom.ownerDocument ?? document),
       boost: command.source.endsWith('.sty') || command.source.endsWith('.tex') ? 5 : 1,
       apply(view: any, _completion: unknown, from: number, to: number) {
         const expanded = expandSnippet(command.snippet || '\\' + command.name);

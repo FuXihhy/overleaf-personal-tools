@@ -1,6 +1,6 @@
-import { CODEX_NATIVE_HOST, CODEX_PORT, parseCodexEvent, validCodexRequest, isCodexSelection, isCodexAnswerQuote, record, type CodexMessage } from './types';
+import { CODEX_NATIVE_HOST, CODEX_PORT, codexAccessMode, parseCodexEvent, validCodexRequest, isCodexSelection, isCodexAnswerQuote, isCodexActivityStatus, record, type CodexMessage } from './types';
 import { PromptQueue } from './prompt-queue';
-import { codexStorageKey } from './storage';
+import { codexStorageKey, loadCodexSettings } from './storage';
 import type { ProjectCacheCoordinator } from './cache-lifecycle';
 
 export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: (sender: chrome.runtime.MessageSender, extensionId: string) => boolean): () => void {
@@ -12,27 +12,38 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
     const projectId = new URL(port.sender.url!).pathname.split('/')[2];
     let native: chrome.runtime.Port | undefined;
     let ended = false;
-    const pending = new Map<string, { op: string; timer: ReturnType<typeof setTimeout> }>();
+    const pending = new Map<string, { op: string; timer: ReturnType<typeof setTimeout>; checkingAccess: boolean }>();
+    const release = (id: string) => {
+      const entry = pending.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);pending.delete(id);
+      if (['ask','new-chat','history-select'].includes(entry.op) && projectTurns.get(projectId) === id) projectTurns.delete(projectId);
+    };
     const send = (value: unknown) => { if (!ended) try { port.postMessage(value); } catch { stop(); } };
     const stop = () => {
       if (ended) return; ended = true; connections.delete(stop);
-      for (const [id, p] of pending) {
-        clearTimeout(p.timer);
-        if (projectTurns.get(projectId) === id) projectTurns.delete(projectId);
-      }
-      pending.clear();
+      for (const id of pending.keys()) release(id);
       try { native?.disconnect(); } catch { /* Already closed. */ }
       try { port.disconnect(); } catch { /* Already closed. */ }
     };
     connections.add(stop);
     port.onDisconnect.addListener(() => { void runtime.lastError; stop(); });
-    port.onMessage.addListener(raw => {
+    port.onMessage.addListener(async raw => {
       const data = record(raw);
       if (!validCodexRequest(raw) || raw.projectId !== projectId) {
         if (typeof data?.id === 'string' && /^[\w-]{1,100}$/.test(data.id)) send({ id: data.id, type: 'error', message: 'Invalid Codex request or project.' });
         return;
       }
-      if (pending.has(raw.id)) return;
+      if (ended || pending.has(raw.id)) return;
+      if (raw.op === 'cancel') {
+        let cancelledAsk = false;
+        for (const [id, entry] of pending) if (entry.checkingAccess) {
+          release(id);
+          send({id,type:'error',notAccepted:true,message:'Cancelled before sending.'});
+          if (entry.op === 'ask') cancelledAsk = true;
+        }
+        if (cancelledAsk) { send({id:raw.id,type:'done'}); return; }
+      }
       if (['ask', 'new-chat', 'history-select'].includes(raw.op) && projectTurns.has(projectId)) {
         send({ id: raw.id, type: 'error', message: 'This project is already answering in another request. Stop it or wait before starting another conversation.' }); return;
       }
@@ -40,13 +51,37 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
         send({ id: raw.id, type: 'error', message: 'A Codex request is already running.' }); return;
       }
       try {
+        const timer = setTimeout(() => {
+          if (raw.op.startsWith('source-')) {
+            // A queued context upload must not terminate an unrelated active
+            // answer on this shared connection. Late upload ACKs are ignored.
+            release(raw.id); send({ id: raw.id, type: 'error', message: 'Project source synchronization timed out. The question was not sent.' });
+          } else { send({ id: raw.id, type: 'error', message: 'Codex request timed out.' }); stop(); }
+        }, raw.op === 'ask' ? 590_000 : 55_000);
+        const mode = codexAccessMode(raw.settings);
+        const entry = {op:raw.op,timer,checkingAccess:mode !== 'project'};
+        pending.set(raw.id, entry);
+        if (['ask', 'new-chat', 'history-select'].includes(raw.op)) projectTurns.set(projectId, raw.id);
+        if (entry.checkingAccess) {
+          // Never take a privileged mode from a content message on faith.
+          // Reserve the slot before awaiting storage. A cancellation or tab
+          // close retires this exact entry, even if its id is later reused.
+          const saved = await loadCodexSettings(projectId,raw.accountId).catch(()=>undefined);
+          if (ended || pending.get(raw.id) !== entry) return;
+          if (!raw.settings?.enabled || !saved?.enabled || codexAccessMode(saved) !== mode) {
+            release(raw.id);
+            send({id:raw.id,type:'error',notAccepted:true,errorCode:'access_unverified',
+              message:'Access mode could not be verified. Review the project settings before sending again.'});
+            return;
+          }
+          entry.checkingAccess=false;
+        }
         if (!native) {
           native = runtime.connectNative(CODEX_NATIVE_HOST);
           native.onMessage.addListener(rawEvent => {
-            const event = parseCodexEvent(rawEvent); if (!event || !pending.has(event.id)) return;
+            const event = parseCodexEvent(rawEvent); if (!event || pending.get(event.id)?.checkingAccess !== false) return;
             if (['done','steered','error','status','history','profiles','source'].includes(event.type)) {
-              clearTimeout(pending.get(event.id)!.timer); pending.delete(event.id);
-              if (projectTurns.get(projectId) === event.id) projectTurns.delete(projectId);
+              release(event.id);
             }
             send(event);
           });
@@ -56,15 +91,6 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
             stop();
           });
         }
-        const timer = setTimeout(() => {
-          if (raw.op.startsWith('source-')) {
-            // A queued context upload must not terminate an unrelated active
-            // answer on this shared connection. Late upload ACKs are ignored.
-            pending.delete(raw.id); send({ id: raw.id, type: 'error', message: 'Project source synchronization timed out. The question was not sent.' });
-          } else { send({ id: raw.id, type: 'error', message: 'Codex request timed out.' }); stop(); }
-        }, raw.op === 'ask' ? 590_000 : 55_000);
-        pending.set(raw.id, { op: raw.op, timer });
-        if (['ask', 'new-chat', 'history-select'].includes(raw.op)) projectTurns.set(projectId, raw.id);
         native.postMessage(raw);
       } catch (error) {
         send({ id: raw.id, type: 'error', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) }); stop();
@@ -80,11 +106,13 @@ function validMessages(value: unknown): value is CodexMessage[] {
   let length = 0;
   return value.every(item => {
     const m = record(item);
-    if (!m || !['user','assistant'].includes(String(m.role)) || typeof m.text !== 'string' || Object.keys(m).some(k => !['role','text','selection','answerQuote','messageId'].includes(k))) return false;
+    if (!m || !['user','assistant'].includes(String(m.role)) || typeof m.text !== 'string' || Object.keys(m).some(k => !['role','text','selection','answerQuote','messageId','activity','activityStatus'].includes(k))) return false;
     if(m.messageId!==undefined && (typeof m.messageId!=='string' || !/^[\w.:-]{1,300}$/.test(m.messageId)))return false;
     if (m.selection !== undefined && (m.role !== 'user' || !isCodexSelection(m.selection))) return false;
     if (m.answerQuote !== undefined && (m.role !== 'user' || !isCodexAnswerQuote(m.answerQuote))) return false;
-    length += m.text.length + (m.selection ? JSON.stringify(m.selection).length : 0) + (m.answerQuote ? JSON.stringify(m.answerQuote).length : 0); return length <= 400_000;
+    if (m.activity !== undefined && (m.role !== 'assistant' || typeof m.activity !== 'string')) return false;
+    if (m.activityStatus !== undefined && (m.role !== 'assistant' || !isCodexActivityStatus(m.activityStatus))) return false;
+    length += m.text.length + (typeof m.activity === 'string' ? m.activity.length : 0) + (m.selection ? JSON.stringify(m.selection).length : 0) + (m.answerQuote ? JSON.stringify(m.answerQuote).length : 0); return length <= 400_000;
   });
 }
 export function registerCodexHistory(runtime: typeof chrome.runtime, session: chrome.storage.StorageArea, allowed: (sender: chrome.runtime.MessageSender, extensionId: string) => boolean, cache?: ProjectCacheCoordinator): void {

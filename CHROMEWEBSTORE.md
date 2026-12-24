@@ -1,6 +1,6 @@
 # Chrome Web Store preparation record
 
-Last updated: 2026-11-06
+Last updated: 2026-12-24
 
 ## Distribution status
 
@@ -12,6 +12,22 @@ User documentation: [README](README.md), [installation](docs/installation.md), [
 
 Release history is maintained in [CHANGELOG.md](CHANGELOG.md). Historical acceptance documents retain their original platform/version scope. Windows real-page evidence does not stand in for macOS acceptance or a new user's installation.
 
+Version 0.12.22 adds dismiss buttons to quoted-source, operation-result, and synchronization notices. Dismissal preserves drafts, quotes and recovery behavior; no permissions or data destinations change.
+
+Version 0.12.23 bounds extension command-completion help to a compact summary and viewport-aware panel, preventing long macro definitions from covering the editor. Full insertion templates and rendering definitions are preserved; no permissions or data destinations change.
+
+Version 0.12.24 makes assistant submissions wait for pending settings saves and refreshes settings changed in other tabs. Model identifiers accepted by the native host are preserved. It adds no permissions or data destinations.
+
+Version 0.12.26 distinguishes a working local Codex service from an unavailable handoff for the current conversation. The native helper checks contention on the registered conversation's existing writer lock on supported systems. It uses only local, read-only owner discovery and reports a scoped status. No new browser permissions or data destinations are required.
+
+Version 0.12.28 adds user-initiated copy buttons at both ends of assistant code blocks. It uses the existing clipboard helper with no new permissions or data flows.
+
+Version 0.12.29 lets users rename conversations and keep private notes in project history. These fields use existing local extension storage, keyed by Overleaf account, project, provider and conversation. Saving a blank field removes that override. The extension does not include the fields in model requests or send them to the native helper. No permissions were added.
+
+Version 0.12.30 displays the name in the assistant header and adds an optional naming prompt, off by default. The local helper includes the original title with history pages. A new custom name stays in the page until the first turn is accepted. The prompt preference and custom names use existing local storage. No new permissions or destinations are required.
+
+Version 0.12.27 adds optional Research and Full Codex access settings. Project only remains the default. Chrome permissions stay unchanged. The additional data flows below apply when the user chooses a broader mode or makes it their account default.
+
 ## Proposed product description
 
 **Name:** Overleaf Personal Tools
@@ -19,6 +35,12 @@ Release history is maintained in [CHANGELOG.md](CHANGELOG.md). Historical accept
 **Single purpose:** Assist manuscript work in Overleaf with project-aware command completion, formula preview, and explicitly requested manuscript questions within the editor.
 
 The extension integrates LaTeX Preview and Codex Assistant into Overleaf's existing settings. It supports the English and Chinese Overleaf sites, follows the site language/theme, and provides Code/LaTeX Visual interactions. Preview can use packaged MathJax, a dedicated Overleaf cloud workspace, or a separately installed sandboxed local TeX helper. Questions use a separately installed native helper with the user's existing Codex configuration or an explicitly selected compatible API connection.
+
+Version 0.12.19 separates visible Codex progress from final answers with an accessible Completed disclosure, retained in local conversation history. It adds no permissions and does not request hidden reasoning.
+
+Version 0.12.20 fixes Visual formula rendering for enabled, supported package commands such as `physics`'s `\Tr`, preserving preview source preferences and adding no permissions.
+
+Version 0.12.21 improves manuscript typing responsiveness while reading older assistant replies and keeps passage references tied to the selected occurrence.
 
 This is an independent integration. Product names and artwork must not imply endorsement by Overleaf, OpenAI, or an API provider. A Web Store publication still requires a separate review of distributable artwork, listing assets, and brand presentation.
 
@@ -43,6 +65,7 @@ There is no `tabs`, `history`, `cookies`, clipboard or all-sites permission. Cac
 | --- | --- | --- |
 | Manuscript content and source positions | Browser analysis; optional validated native project snapshots and retained read-only mirrors; quoted selections in history | Cloud preview sends formula/preamble/dependencies to the user's Overleaf workspace. Submitted questions send chosen context to the selected Codex service or API. |
 | Questions, answers and selected answer quotations | Bounded browser display cache and native histories; Codex keeps its normal conversation records | Chosen model service processes submitted questions and continuation context. API histories remain separate from Codex Desktop. |
+| Research queries and Full Codex tool inputs and results | Optional live search or locally configured Codex tools, subject to local permissions | Queries may reach search providers. Full Codex may access or edit local files, run commands, or send data to configured services. |
 | Account/project identifiers and preferences | Local scope bindings, coordination state, file metadata and hashes | Existing Overleaf operations use the same account/project context; no email is used as the scope key. |
 | Authentication | Existing Overleaf session and transient same-origin CSRF token; Codex owns its login; API key in a restricted native file | API key authenticates requests only to its selected endpoint; redirects are not followed. No account-password collection or copied Codex credentials. |
 | Queue and source-retention state | Up to eight queued items within 1 MiB, including captured references/context and settings; paused after reload | Only explicit submission/resume advances queued questions. Cleanup alarms do not send inference requests. |

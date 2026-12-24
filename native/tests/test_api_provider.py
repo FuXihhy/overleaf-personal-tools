@@ -723,9 +723,12 @@ class BackendTests(unittest.TestCase):
         self.backend.new_chat(dict(first,id='reset',op='new-chat'))
         self.assertIsNone(store.read(first))
         self.assertEqual(store.list(first)['conversations'][0]['id'],previous)
+        self.backend.history(dict(first,id='empty',op='history-read'))
+        self.assertNotIn('conversationTitle',self.host.events[-1])
         self.backend.history(dict(first,id='select',op='history-select',conversationId=previous))
         event=self.host.events[-1]
         self.assertEqual(event['conversationId'],previous)
+        self.assertEqual(event['conversationTitle'],store.list(first)['conversations'][0]['title'])
         self.assertEqual(event['messages'][0]['answerQuote']['text'],'Quoted answer')
 
     def test_stale_thread_or_revision_stops_before_request(self):
