@@ -1,11 +1,48 @@
 import { describe, expect, it } from 'vitest';
-import { API_BUDGET_LIMITS, DEFAULT_CODEX_SETTINGS, codexAccessMode, codexCacheMode, isCodexAnswerQuote, isCodexSelection, parseCodexEvent, validCodexRequest, validateCodexSettings } from '../src/codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, API_BUDGET_LIMITS, DEFAULT_CODEX_SETTINGS, codexAccessMode, codexCacheMode, isCodexAnswerQuote, isCodexSelection, parseCodexEvent, validCodexRequest, validateCodexSettings } from '../src/codex/types';
 
 const projectId = '0123456789abcdef01234567';
 const selection = { path: 'chapter/notes.tex', text: 'x=0', from: 12, to: 15, startLine: 2, endLine: 2, before: 'Assume ', after: '.' };
 const ask = () => ({ version: 1, id: 'request-1', op: 'ask', projectId, question: 'Why does this vanish?', selection: { ...selection }, settings: { ...DEFAULT_CODEX_SETTINGS }, files: [{ path: 'chapter/notes.tex', content: 'Assume x=0.' }] });
 
 describe('Codex messages crossing extension/native boundaries', () => {
+  it('keeps read-only history options out of sending and selection requests', () => {
+    const id='11111111-2222-3333-4444-555555555555';
+    const read={version:1,id:'read',op:'history-read',projectId,conversationId:id,localOnly:true};
+    const list={version:1,id:'list',op:'history-list',projectId,historyQuery:'公式'};
+    expect(validCodexRequest(read)).toBe(true); expect(validCodexRequest(list)).toBe(true);
+    for (const invalid of [{...read,localOnly:false},{...read,op:'history-select'},{...read,historyQuery:'test'},
+      {...read,conversationId:undefined},{...list,historyQuery:' '},{...list,historyQuery:'x'.repeat(129)},
+      {...ask(),historyQuery:'test'},{...ask(),localOnly:true}]) expect(validCodexRequest(invalid)).toBe(false);
+    const row={id,updatedAt:0,title:'title',matchSnippet:'latest 公式'};
+    const history={id:'list',type:'history',conversations:[row]};
+    expect(parseCodexEvent(history)?.conversations).toEqual([row]);
+    expect(parseCodexEvent({...history,conversations:[{...row,matchSnippet:'x'.repeat(411)}]})).toBeUndefined();
+  });
+  it('preserves explicit API effort only for a matching compatible connection',()=>{
+    const providerId='11111111-2222-3333-4444-555555555555';
+    for (const apiEffort of ['none','minimal','low','medium','high','xhigh','max']){
+      const settings={...DEFAULT_CODEX_SETTINGS,providerId,apiEffort,effort:'ultra'};
+      expect(validateCodexSettings(settings)).toEqual(settings);
+      expect(validCodexRequest({...ask(),providerId,settings})).toBe(true);
+      expect(validCodexRequest({...ask(),settings})).toBe(false);
+      expect(validateCodexSettings({...settings,providerId:ANTIGRAVITY_PROVIDER_ID})).not.toHaveProperty('apiEffort');
+      expect(validateCodexSettings({...settings,providerId:undefined})).not.toHaveProperty('apiEffort');
+    }
+    for(const apiEffort of ['','ultra','fake',0,{},null]){
+      expect(validCodexRequest({...ask(),providerId,settings:{...DEFAULT_CODEX_SETTINGS,providerId,apiEffort}})).toBe(false);
+    }
+  });
+  it('keeps Antigravity routing explicit and separate from saved API profiles', () => {
+    const providerId=ANTIGRAVITY_PROVIDER_ID;
+    const settings={...DEFAULT_CODEX_SETTINGS,providerId,apiModel:'agy-model-1'};
+    expect(validateCodexSettings({...settings,providerId:providerId.toUpperCase(),accessMode:'full',apiMaxReadRounds:1})).toEqual(settings);
+    expect(validCodexRequest({...ask(),providerId,settings})).toBe(true);
+    expect(validCodexRequest({...ask(),settings})).toBe(false);
+    expect(validCodexRequest({...ask(),providerId})).toBe(false);
+    expect(validCodexRequest({...ask(),providerId,settings:{...settings,apiTimeoutSeconds:120}})).toBe(false);
+    expect(parseCodexEvent({id:'profiles',type:'profiles',profiles:[{id:providerId,name:'alias',model:'test',baseUrl:'https://example.org',hasKey:true}]})?.profiles).toEqual([]);
+  });
   it('defaults to project-only and limits access modes to Codex turns', () => {
     expect(codexAccessMode()).toBe('project');
     expect(validateCodexSettings(DEFAULT_CODEX_SETTINGS)).toEqual(DEFAULT_CODEX_SETTINGS);

@@ -65,6 +65,10 @@ describe('isolated cloud file bundle', () => {
     const original = await buildFixture(contents, { extraFilesMode: 'none' });
     const configured = await buildFixture(contents, { extraFilesMode: 'none', previewSources: [{ id: 'file:main.tex', enabled: true }, { id: 'file:part.tex', enabled: true }] });
     expect(configured).toEqual(original);
+    const manual = await buildFixture(contents, { extraFilesMode: 'none', previewOrder: 'manual',
+      previewSources: [{ id: 'file:main.tex', enabled: true }, { id: 'file:part.tex', enabled: true }] });
+    expect(manual.entry).toContain('\\input{part.tex}');
+    expect(manual.entry.indexOf('\\input{part.tex}')).toBeGreaterThan(manual.entry.indexOf('\\def\\choice{C}'));
   });
 
   it('keeps natural anchors when only disabling a package and filters a multi-package declaration', async () => {

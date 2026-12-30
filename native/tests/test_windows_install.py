@@ -16,6 +16,35 @@ import native_setup
 
 
 class InstallerRepairTests(unittest.TestCase):
+    def test_windows_audit_covers_every_installed_module(self):
+        root = Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location('opt_installation_audit', root / 'scripts/windows-installation-audit.py')
+        audit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(audit)
+        expected = {name: set(files) for name, _, files in audit.HOSTS}
+        self.assertIn('antigravity_cli.py', expected[codex_installer.HOST_NAME])
+        for installer, name in ((tex_installer, 'host.py'), (codex_installer, 'codex_host.py')):
+            with self.subTest(host=installer.HOST_NAME), tempfile.TemporaryDirectory() as folder:
+                with mock.patch.object(installer, 'registration'):
+                    directory, _ = installer.install('a' * 32, root / 'native' / name, Path(folder).resolve())
+                self.assertEqual({p.name for p in directory.glob('*.py')}, expected[installer.HOST_NAME])
+
+    def test_missing_antigravity_module_preserves_existing_helper(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(codex_installer, 'registration') as registry:
+            home = Path(folder).resolve() / 'user'
+            source = home.parent / 'codex_host.py'
+            source.write_text('# existing helper\n')
+            directory, _ = codex_installer.install('a' * 32, source, home)
+            registry.reset_mock()
+            for module in Path(__file__).resolve().parents[1].glob('*.py'):
+                if module.name != 'antigravity_cli.py':
+                    (source.parent / module.name).write_bytes(module.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'antigravity_cli[.]py'):
+                codex_installer.install('a' * 32, source, home)
+            registry.assert_not_called()
+            self.assertEqual((directory / source.name).read_text(), '# existing helper\n')
+            self.assertFalse((directory / 'api_provider.py').exists())
+
     def test_missing_manifest_still_removes_only_owned_registry_reference(self):
         for installer, name in ((tex_installer, 'host.py'), (codex_installer, 'codex_host.py')):
             with self.subTest(host=installer.HOST_NAME), tempfile.TemporaryDirectory() as folder:

@@ -2,7 +2,7 @@
 
 首次安装优先使用[安装与验收快速指南](../acceptance/README.md)的一条命令流程；本文保留逐步安装、权限和数据边界，便于诊断与维护。Windows 发现的共享问题及 macOS 回归建议见[跨平台同步说明](cross-platform-fixes-0.12.17.md)。
 
-Windows 支持已合入默认分支，固定扩展 ID 为 `pffppbkokpnfafpechmlambifflkmbbn`，包含 LaTeX Preview 和 Codex Assistant。请按[当前安装指南](installation.md)使用同版本扩展与 helper。0.12.15–0.12.17 的原始开发验收分别见[验收记录](windows-acceptance.md)和[连接修复记录](windows-connection-acceptance.md)；这些证据不追溯适用于未修改的 v0.12.14 发布包，也不自动代表后续版本所有操作均已实测。
+Windows 支持已合入默认分支，固定扩展 ID 为 `pffppbkokpnfafpechmlambifflkmbbn`，包含 LaTeX Tools 和 Codex Assistant。请按[当前安装指南](installation.md)使用同版本扩展与 helper。0.12.15–0.12.17 的原始开发验收分别见[验收记录](windows-acceptance.md)和[连接修复记录](windows-connection-acceptance.md)；这些证据不追溯适用于未修改的 v0.12.14 发布包，也不自动代表后续版本所有操作均已实测。
 
 ## 安装与更新
 
@@ -25,11 +25,11 @@ python -X utf8 scripts/windows-installation-audit.py --expect-workspace '<your-e
 
 **工作目录和 app-server 项目绑定不保证 Desktop 侧栏归类。** 本次 Windows 实际验收中，新线程的 `cwd` 和 backend `projectId` 已正确回读，但在执行移动操作前，Desktop 的本地项目分类仍为空；两者是独立的归属记录。新旧聊天都可能需要在 Desktop 使用 Move / 移动到项目操作归入 Overleaf，再核对侧栏结果。补配置不会自动迁移已有聊天，扩展也不直接改写 Desktop 全局状态或聊天库来强制分类。
 
-只读安装审计同时核验两个注册项、固定扩展来源、版本与 14 个 Python 安装副本，并在 `workspaceConfiguration` 中单独报告工作区状态。指定 `--expect-workspace` 时，缺少配置、路径不符或没有 backend 项目 ID 均返回失败；可再用 `--expect-project-id` 检查已核实的 backend ID。未指定期望工作区时，文件安装通过与 `workspaceStatus: unconfigured` 可以并存，并会明确输出警告。报告默认写到 `artifacts/windows-installation-audit-<版本>.json`；它只读取工作区路径和项目 ID，不读取凭据或历史，不调用 backend 验证项目当前是否存在，因此保留 `backendProjectVerified: false`。审计通过不证明任何新旧聊天已归入 Desktop 侧栏的目标项目。
+只读安装审计同时核验两个注册项、固定扩展来源、版本与 清单中的全部 Python 安装副本，并在 `workspaceConfiguration` 中单独报告工作区状态。指定 `--expect-workspace` 时，缺少配置、路径不符或没有 backend 项目 ID 均返回失败；可再用 `--expect-project-id` 检查已核实的 backend ID。未指定期望工作区时，文件安装通过与 `workspaceStatus: unconfigured` 可以并存，并会明确输出警告。报告默认写到 `artifacts/windows-installation-audit-<版本>.json`；它只读取工作区路径和项目 ID，不读取凭据或历史，不调用 backend 验证项目当前是否存在，因此保留 `backendProjectVerified: false`。审计通过不证明任何新旧聊天已归入 Desktop 侧栏的目标项目。
 
 程序位于 `%USERPROFILE%\.overleaf-personal-tools\codex-native-host` 与 `native-host`；manifest 位于同一产品目录下的 `NativeMessagingHosts`。使用用户目录可避免打包版 Codex 将 LocalAppData 重定向到 MSIX 缓存，导致 Chrome 看不到同名文件。注册表使用 `HKCU\Software\Google\Chrome\NativeMessagingHosts`，只允许固定扩展 ID。遇到不属于本安装器的目录或注册项会报错，不覆盖。
 
-Chrome 打开 `chrome://extensions`，开启开发者模式，加载 checkout 的 `dist`，然后刷新 Overleaf。实际 ID 必须与固定 ID 和两个 manifest 的 `allowed_origins` 一致。入口为 Settings → Extension → LaTeX Preview / Codex Assistant。Check connection 读取登录状态、模型及推理强度，并检查完整项目读取工具目录，不发送问题。成功显示“本机后台已检查”：这是扩展启动的独立 CLI 后台，与桌面窗口是否打开无关，也不证明实际推理、当前项目同步或桌面聊天写入权已经通过验收。项目同步失败时另显示受阻状态，关闭提示或重新检查后台不能清除该错误。`python -X utf8 scripts/windows-native-smoke.py` 检查已安装的同一启动器和帧协议，不能替代真实页面验收。
+Chrome 打开 `chrome://extensions`，开启开发者模式，加载 checkout 的 `dist`，然后刷新 Overleaf。实际 ID 必须与固定 ID 和两个 manifest 的 `allowed_origins` 一致。入口为 Settings → Extension → LaTeX Tools / Codex Assistant。Check connection 读取登录状态、模型及推理强度，并检查完整项目读取工具目录，不发送问题。成功显示“本机后台已检查”：这是扩展启动的独立 CLI 后台，与桌面窗口是否打开无关，也不证明实际推理、当前项目同步或桌面聊天写入权已经通过验收。项目同步失败时另显示受阻状态，关闭提示或重新检查后台不能清除该错误。`python -X utf8 scripts/windows-native-smoke.py` 检查已安装的同一启动器和帧协议，不能替代真实页面验收。
 
 更新时先保留未发送草稿，等生成结束，更新源码后重新运行构建与两个安装器。在 Chrome 点击“重新加载”再刷新项目页。**不要卸载扩展来更新**，避免丢失浏览器设置。
 

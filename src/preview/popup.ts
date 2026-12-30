@@ -32,6 +32,7 @@ export const previewPopupStyles = `
   .opt-formula-popup .opt-formula-body{box-sizing:border-box;color:inherit;max-width:100%;overflow:auto}
   .opt-formula-popup .opt-preview-source{font-family:inherit;font-size:12px;font-weight:400;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere}
   .opt-formula-popup .opt-formula-body svg{max-width:none;vertical-align:middle}
+  .opt-formula-popup svg [data-opt-missing]{pointer-events:bounding-box;cursor:help}
   .opt-formula-popup .opt-formula-body img{display:block;max-width:none;background:white}
   .opt-formula-popup .opt-formula-body .opt-preview-message{font-size:12px;font-weight:400;line-height:18px;white-space:normal;max-width:440px;text-align:center;margin:0 auto;color:#71777d}
 `;

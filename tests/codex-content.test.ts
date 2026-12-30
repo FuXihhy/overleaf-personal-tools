@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { webcrypto } from 'node:crypto';
 import { DEFAULT_SETTINGS, emptyIndex, type ProjectIndex } from '../src/core/types';
-import { DEFAULT_CODEX_SETTINGS, type CodexEvent, type CodexMessage, type CodexSettings } from '../src/codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_CODEX_SETTINGS, type CodexEvent, type CodexMessage, type CodexSettings } from '../src/codex/types';
 import type { CodexPanelOptions } from '../src/codex/panel';
 import type { PanelActions, PanelModel } from '../src/settings/native-panel';
 
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   revealSource: vi.fn(), sourceCheck: vi.fn(), acquireCachePage: vi.fn(),
   renderedMacros: [] as string[][],
   panel: { setConversation:vi.fn(), setCacheNotice:vi.fn(), setConnection:vi.fn(), appendMessage: vi.fn(), setMessages: vi.fn(), syncMessages:vi.fn(), isOpen:vi.fn(), setRemoteState:vi.fn(), setAssistantText: vi.fn(), setAssistantResponse: vi.fn(), setSelection: vi.fn(), clearSelection: vi.fn(), clearAnswerQuote: vi.fn(), setStatus: vi.fn(), setBusy: vi.fn(), update: vi.fn(), destroy: vi.fn(), setHistoryPaging:vi.fn(), prependMessages:vi.fn(),setPosition:vi.fn(),setQueue:vi.fn(),setSteering:vi.fn(),insertSteeringMessage:vi.fn() },
-  ui: { update: vi.fn(), refreshForm: vi.fn(), flushCodexSettings:vi.fn(), destroy: vi.fn() },
+  ui: { update: vi.fn(), refreshForm: vi.fn(), reconcileCodex: vi.fn(), flushCodexSettings:vi.fn(), destroy: vi.fn() },
 }));
 vi.mock('../src/overleaf/project-source', () => ({ OverleafProjectSource: class {
   discover = mocks.discover; readFile = mocks.readFile; captureFull = mocks.captureFull; setRootPath = vi.fn(); setLiveDocument = vi.fn(); observeNativeRoot = vi.fn(); invalidate = vi.fn();
@@ -33,7 +33,7 @@ vi.mock('../src/codex/client', () => ({ CodexClient: class { request = (op: stri
 vi.mock('../src/codex/cache-lifecycle', () => ({ createProjectCachePage: () => ({ acquire: mocks.acquireCachePage }) }));
 vi.mock('../src/codex/storage', () => ({
   codexStorageKey: (project: string, account?: string) => `codex:${account}:${project}`,
-  loadCodexSettings:mocks.loadCodexSettings, saveCodexSettings:async(project:string,account:string|undefined,settings:CodexSettings)=>{await mocks.saveCodexSettings(project,account,settings);mocks.storedCodexSettings={...settings};}, saveCodexDefaults: mocks.saveDefaults,
+  loadCodexSettings:mocks.loadCodexSettings, saveCodexSettings:async(project:string,account:string|undefined,settings:CodexSettings,...expected:unknown[])=>{await mocks.saveCodexSettings(project,account,settings,...expected);mocks.storedCodexSettings={...settings};}, saveCodexDefaults: mocks.saveDefaults,
   loadCodexPanelPosition:async()=> 'left',saveCodexPanelPosition:vi.fn(),
   loadCodexClickToCopy:async()=>false,saveCodexClickToCopy:vi.fn(),loadCodexCopyToast:async()=>false,saveCodexCopyToast:vi.fn(),
   loadCodexBusyMessageBehavior:async()=> 'queue',saveCodexBusyMessageBehavior:vi.fn(),
@@ -199,6 +199,8 @@ describe('Codex content integration', () => {
     await boot();
     const settings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'gpt-6-astra',effort:'ultra'};
     mocks.storedCodexSettings=settings;mocks.request.mockClear();mocks.close.mockClear();
+    await expect(mocks.panelOptions!.onSend('Use shared project settings',selection)).rejects.toThrow('Review before sending');
+    expect(mocks.request).not.toHaveBeenCalled();
     await mocks.panelOptions!.onSend('Use shared project settings',selection);
     expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings}),expect.any(Function));
     expect(mocks.close).not.toHaveBeenCalled();expect(mocks.ui.refreshForm).toHaveBeenCalled();
@@ -214,12 +216,12 @@ describe('Codex content integration', () => {
   });
   it('keeps active and queued settings snapshots when another page edits future requests',async()=>{
     await boot();const first=deferred<CodexEvent>();let asks=0;
-    const active={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const,model:'model-a',effort:'high'};
+    const active={...DEFAULT_CODEX_SETTINGS,model:'model-a',effort:'high'};
     const queued={...active,model:'model-b',effort:'ultra'};
-    mocks.storedCodexSettings=active;
+    mocks.storedCodexSettings=active;window.dispatchEvent(new Event('focus'));await flush();
     mocks.request.mockImplementation(async(op)=>op==='ask' && ++asks===1?first.promise:{id:'done',type:'done',text:'Complete'});
     const sending=mocks.panelOptions!.onSend('First request',selection);await flush();
-    mocks.storedCodexSettings=queued;await mocks.panelOptions!.onQueue!('Captured follow-up',selection);
+    mocks.storedCodexSettings=queued;window.dispatchEvent(new Event('focus'));await flush();await mocks.panelOptions!.onQueue!('Captured follow-up',selection);
     mocks.storedCodexSettings={...active,model:'model-c',effort:'low'};
     first.resolve({id:'first',type:'done',text:'First answer'});await sending;await flush();
     const requests=mocks.request.mock.calls.filter(([op])=>op==='ask');
@@ -265,6 +267,14 @@ describe('Codex content integration', () => {
     expect(mocks.sourceCheck.mock.calls.map(([data])=>data.snapshotId)).toEqual(['ab'.repeat(32),'ab'.repeat(32)]);
     expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);
     expect(mocks.model!().codex?.cacheMode).toBe('normal');
+  });
+  it('resets the composer count after confirmed cache removal',async()=>{
+    await boot();await mocks.actions!.onSyncProjectCache!();
+    expect(mocks.panelOptions!.getComposerState!().snapshot?.count).toBe(1);
+    mocks.sourceRequest.mockResolvedValue({id:'source',type:'source',cacheInfo:{snapshotCount:0,totalBytes:0,cacheRevision:'ab'.repeat(32)}});
+    await mocks.actions!.inspectProjectCache!();await mocks.actions!.clearProjectCache!();
+    expect(mocks.panelOptions!.getComposerState!().snapshot).toBeUndefined();
+    expect(mocks.panel.setCacheNotice).toHaveBeenLastCalledWith(null);
   });
   it('requires a reviewed exact cache revision before explicit cleanup and leaves chat history independent',async()=>{
     await boot();const cacheInfo={folder:'C:\\Synthetic\\managed-source',snapshotCount:2,totalBytes:400,lastSyncedAt:1800000000,temporaryCount:0,persistentCount:2,legacyCount:0,pageCount:1,pinCount:0,cleanupPending:false,cacheRevision:'ab'.repeat(32)};
@@ -735,13 +745,14 @@ describe('Codex content integration', () => {
     expect(mocks.request.mock.calls.some(([op]) => op === 'ask')).toBe(false);
     expect(mocks.panel.setConversation).not.toHaveBeenCalled();
   });
-  it('clears a prepared answer quote on explicit conversation change',async()=>{
+  it('lets the panel swap both saved draft quotes on explicit conversation change',async()=>{
     withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
     await mocks.panelOptions!.onSelectConversation!(conversationId);
-    expect(mocks.panel.clearAnswerQuote).toHaveBeenCalledOnce();
-    mocks.panel.clearAnswerQuote.mockClear();
+    expect(mocks.panel.setConversation).toHaveBeenLastCalledWith(conversationId,undefined,false);
+    expect(mocks.panel.clearAnswerQuote).not.toHaveBeenCalled();
     await mocks.panelOptions!.onNewChat();
-    expect(mocks.panel.clearAnswerQuote).toHaveBeenCalledOnce();
+    expect(mocks.panel.setConversation).toHaveBeenLastCalledWith(undefined,undefined,false);
+    expect(mocks.panel.clearAnswerQuote).not.toHaveBeenCalled();
   });
 
   it('updates visible remote history through reconciliation without clearing selection or rebuilding the transcript',async()=>{
@@ -993,6 +1004,21 @@ describe('Codex content integration', () => {
     expect(mocks.saveMessages).toHaveBeenLastCalledWith(expect.any(String),account.content,[...messages,{role:'user',text:'Continue'},{role:'assistant',text:'Continued answer'}]);
     account.remove();
   });
+  it('requests only committed local history to find older hits, rejecting changed threads and stuck cursors', async () => {
+    await boot();
+    mocks.request.mockResolvedValueOnce(historyPage(initialMessages, {nextCursor:'before'}));
+    await mocks.panelOptions!.onSelectConversation!(conversationId);
+    mocks.request.mockResolvedValueOnce(historyPage(initialMessages, {conversationId:'another'}));
+    await expect(mocks.panelOptions!.onLoadOlderMessages!('search')).rejects.toThrow('Conversation changed');
+    expect(mocks.request).toHaveBeenLastCalledWith('history-read',{conversationId,cursor:'before',localOnly:true});
+    mocks.request.mockResolvedValueOnce(historyPage(initialMessages, {nextCursor:'before'}));
+    await expect(mocks.panelOptions!.onLoadOlderMessages!('search')).rejects.toThrow('Conversation changed');
+    expect(mocks.panel.prependMessages).not.toHaveBeenCalled();
+    mocks.request.mockResolvedValueOnce(historyPage());
+    await mocks.panelOptions!.onLoadOlderMessages!('search');
+    expect(mocks.panel.prependMessages).toHaveBeenCalledExactlyOnceWith(initialMessages);
+  });
+
   it('switches scoped local history, prepends older pages, and keeps them when sending again', async () => {
     await boot();mocks.request.mockClear();mocks.panel.setMessages.mockClear();mocks.loadMessages.mockClear();
     const id='00000000-0000-7000-8000-000000000001';
@@ -1102,9 +1128,10 @@ describe('optional API source integration', () => {
     withAccount();route();await boot();
     expect(mocks.model!().codex?.providerId).toBeUndefined();
     await mocks.actions!.refreshCodexProviders!();
-    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,providerId:api});
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,providerId:api,apiEffort:'high',effort:'low'});
     expect(mocks.panel.setMessages).toHaveBeenLastCalledWith(apiMessages);
-    expect(mocks.panel.clearAnswerQuote).toHaveBeenCalled();
+    expect(mocks.panel.clearAnswerQuote).not.toHaveBeenCalled();
+    expect(mocks.panel.setConversation).toHaveBeenLastCalledWith(apiConversation,undefined,false);
     expect(mocks.panelOptions!.getSettings()).toEqual(expect.objectContaining({providerId:api,providerName:'Synthetic API'}));
     await flush();expect(mocks.request).toHaveBeenCalledWith('status',{providerId:api});
     expect(mocks.panel.setConnection).toHaveBeenLastCalledWith(expect.objectContaining({state:'connected'}));
@@ -1114,12 +1141,70 @@ describe('optional API source integration', () => {
     expect(ask).toEqual(expect.objectContaining({providerId:api,selection,expectedConversationId:apiConversation,files:[],snapshotId:'ab'.repeat(32)}));
     expect(mocks.sourceRequest).toHaveBeenCalledWith('source-chunk',expect.objectContaining({path:'main.tex',content:'Synthetic source'}));
     for(const [,data] of mocks.sourceRequest.mock.calls)expect(data).not.toHaveProperty('providerId');
+    expect(ask.settings).toMatchObject({apiEffort:'high',effort:'low'});
     expect(ask).not.toHaveProperty('apiKey');
     expect(JSON.stringify(ask)).not.toContain('Earlier question');
     expect(mocks.saveMessages).toHaveBeenLastCalledWith(expect.any(String),expect.any(String),expect.any(Array),api);
     await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS});
     expect(mocks.panel.setMessages).toHaveBeenLastCalledWith(initialMessages);
     expect(mocks.model!().codex?.providerId).toBeUndefined();
+  });
+  it.each(['selection','project'] as const)('switches to Antigravity and scopes its status and %s request to the saved provider',async contextMode=>{
+    withAccount();route();await boot();
+    const apiSettings={...DEFAULT_CODEX_SETTINGS,providerId:api,apiEffort:'max',apiMaxReadRounds:10,apiMaxToolCalls:20,apiTimeoutSeconds:120};
+    await mocks.actions!.saveCodex!(apiSettings);await flush();
+    expect(mocks.saveCodexSettings).toHaveBeenLastCalledWith(expect.any(String),expect.any(String),apiSettings,'project',null);
+    mocks.request.mockClear();
+    await mocks.actions!.saveCodex!({...apiSettings,contextMode,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'selected-model'});await flush();
+    const selected={...DEFAULT_CODEX_SETTINGS,contextMode,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'selected-model'};
+    expect(mocks.saveCodexSettings).toHaveBeenLastCalledWith(expect.any(String),expect.any(String),selected,'project',api);
+    expect(mocks.panelOptions!.getSettings().providerName).toBe('Antigravity');
+    expect(mocks.request).toHaveBeenCalledWith('status',{providerId:ANTIGRAVITY_PROVIDER_ID});
+    await mocks.panelOptions!.onSend('Check this passage',selection);
+    const asks=mocks.request.mock.calls.filter(([op])=>op==='ask');
+    expect(asks).toHaveLength(1);
+    const payload=asks[0][1];
+    expect(payload).toMatchObject({providerId:ANTIGRAVITY_PROVIDER_ID,selection,files:[]});
+    expect(payload.settings).toEqual(selected);
+    if(contextMode==='project'){
+      expect(payload.snapshotId).toBe('ab'.repeat(32));
+      expect(mocks.sourceRequest).toHaveBeenCalledWith('source-chunk',expect.objectContaining({content:'Synthetic source'}));
+    } else {
+      expect(payload).not.toHaveProperty('snapshotId');
+      expect(mocks.captureFull).not.toHaveBeenCalled();
+    }
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS});
+    expect(mocks.saveCodexSettings).toHaveBeenLastCalledWith(expect.any(String),expect.any(String),DEFAULT_CODEX_SETTINGS,'project',ANTIGRAVITY_PROVIDER_ID);
+  });
+  it.each([true,false])('requires review of expanded Antigravity context before source capture, observed=%s',async observed=>{
+    withAccount();route();await boot();
+    const before={...DEFAULT_CODEX_SETTINGS,providerId:ANTIGRAVITY_PROVIDER_ID,contextMode:'selection' as const,cacheMode:'normal' as const,apiModel:'model-a'};
+    await mocks.actions!.saveCodex!(before);await flush();
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'model-b'};
+    if(observed){
+      const changed=vi.mocked(chrome.storage.onChanged.addListener).mock.calls[0][0];
+      const [project,account]=mocks.saveCodexSettings.mock.lastCall!;
+      changed({['codex:'+account+':'+project+':settings']:{newValue:mocks.storedCodexSettings}},'local');
+      await flush();expect(mocks.panelOptions!.getComposerState!().settings.apiModel).toBe('model-b');
+    }
+    await expect(mocks.panelOptions!.onSend('Before review',selection)).rejects.toThrow('complete project');
+    expect(mocks.captureFull).not.toHaveBeenCalled();
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+    await mocks.panelOptions!.onSend('After review',selection);
+    expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);
+    expect(mocks.captureFull).toHaveBeenCalledOnce();
+  });
+  it('does not submit a prepared Antigravity snapshot after another page changes the source during synchronization',async()=>{
+    withAccount();route();await boot();
+    await mocks.actions!.saveCodex!({...DEFAULT_CODEX_SETTINGS,providerId:ANTIGRAVITY_PROVIDER_ID});
+    mocks.sourceCheck.mockImplementationOnce(async ({snapshotId})=>{
+      mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS};
+      return {id:'check',type:'source',snapshotId};
+    });
+    await expect(mocks.panelOptions!.onSend('Keep this draft',selection)).rejects.toThrow('Another page changed');
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+    expect(mocks.model!().codex?.providerId).toBe(ANTIGRAVITY_PROVIDER_ID);
+    expect(mocks.panel.setMessages).toHaveBeenLastCalledWith(apiMessages);
   });
   it('reserves the connection across source persistence and history loading so a new send cannot race the switch',async()=>{
     withAccount();route();await boot();mocks.close.mockClear();mocks.request.mockClear();
@@ -1289,6 +1374,38 @@ describe('captured follow-up queue and active-turn steering',()=>{
     first.resolve({id:'ask',type:'done',text:'Completed'});await sending;durable.resolve();await rejected;
     expect(mocks.panel.setQueue.mock.lastCall![0][0].state).toBe('queued');expect(mocks.panel.setQueue.mock.lastCall![1]).toBe(true);
     expect(mocks.request.mock.calls.some(([op])=>op==='steer')).toBe(false);
+  });
+  it('browses saved history during a turn and holds the edited head until its original slot is released',async()=>{
+    withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
+    const first=deferred<CodexEvent>(), asks:any[]=[];
+    const other='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    mocks.request.mockImplementation(async(op,data,onEvent)=>{
+      if(op==='ask'){
+        asks.push(data);onEvent?.({id:'ask',type:'started',threadId:conversationId,turnId:'turn-'+asks.length});
+        return asks.length===1?first.promise:{id:'ask',type:'done',text:'Answer'};
+      }
+      if(op==='history-list')return {id:'list',type:'history',conversations:[{id:other,title:'Old',updatedAt:1}]};
+      if(op==='history-read' && data?.localOnly)return historyPage([{role:'assistant',text:'Saved'}],{conversationId:other});
+      return historyPage();
+    });
+    const options=mocks.panelOptions!, sending=options.onSend('First');await flush();
+    await options.onListConversations!(undefined,'Saved');
+    expect(mocks.request).toHaveBeenCalledWith('history-list',{limit:30,historyQuery:'Saved'});
+    const page=await options.onReadConversation!(other);
+    expect(page.messages[0].text).toBe('Saved');
+    expect(mocks.request).toHaveBeenCalledWith('history-read',{conversationId:other,localOnly:true});
+    expect(mocks.request.mock.calls.some(([op])=>op==='history-select')).toBe(false);
+    await options.onQueue!('Second',selection,{text:'Quoted answer'});
+    await options.onQueue!('Third');
+    const id=mocks.panel.setQueue.mock.lastCall![0][0].id;
+    expect(options.onQueueEditing!(id)).toBe(true);
+    first.resolve({id:'ask',type:'done',text:'First answer'});await sending;await flush();
+    expect(asks).toHaveLength(1);
+    await options.onEditQueued!(id,'Second edited');await flush();
+    expect(asks).toHaveLength(1);
+    options.onQueueEditing!();await flush();
+    expect(asks.map(value=>value.question)).toEqual(['First','Second edited','Third']);
+    expect(asks[1]).toMatchObject({selection,answerQuote:{text:'Quoted answer'},snapshotId:'ab'.repeat(32)});
   });
   it('sends FIFO after completion using captured context and exact quotations',async()=>{
     await boot();const first=deferred<CodexEvent>();const requests:any[]=[];

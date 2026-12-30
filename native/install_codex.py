@@ -69,16 +69,16 @@ def install(identifier, source, home, workspace=None, project_id=None):
         MARKER: (json.dumps({"name": HOST_NAME, "extensionId": identifier}) + "\n").encode(),
     }
     adapters = {}
-    for name in ('desktop_ipc.py', 'desktop_state.py', 'api_provider.py', 'prompt_display.py',
+    for name in ('desktop_ipc.py', 'desktop_state.py', 'antigravity_cli.py', 'api_provider.py', 'prompt_display.py',
                  'project_context.py', 'manuscript_mcp.py', 'context_transport.py',
                  'platform_utils.py', 'windows_desktop.py', 'cache_lifecycle.py'):
         companion = source.parent / name
-        # Synthetic installer fixtures may supply only a stub host. Production
-        # hosts import both adapters and must ship the matching files atomically.
+        # Synthetic fixtures may supply only a stub host. Validate the complete
+        # production module set before replacing any installed file.
         if companion.is_file():
             adapters[name] = companion.read_bytes()
         elif b'from desktop_' in content['codex_host.py']:
-            raise ValueError('The Codex helper is missing its Desktop adapter: ' + name)
+            raise ValueError('The Codex helper is missing a required module: ' + name)
     # Install dependencies before publishing the entrypoint that imports them.
     content = dict(adapters, **content)
     workspace_path = directory / 'workspace.json'
@@ -245,7 +245,7 @@ def main():
     actions.add_argument("--install", action="store_true", help="Register the host for this user's Google Chrome.")
     actions.add_argument("--uninstall", action="store_true", help="Remove only this host's registration and marked directory.")
     parser.add_argument('--api-only', action='store_true',
-                        help='Install or remove the API helper without accessing Codex or its MCP configuration.')
+                        help='Install or remove the API and Antigravity helper without accessing Codex or its MCP configuration.')
     parser.add_argument("--extension-manifest", type=Path, default=Path(__file__).resolve().parent.parent / "manifest.json")
     parser.add_argument('--workspace', type=Path, help='Existing Codex project directory; history stays in its private data directory.')
     parser.add_argument('--project-id', help='Existing app-server backend project ID; otherwise resolved from the workspace.')

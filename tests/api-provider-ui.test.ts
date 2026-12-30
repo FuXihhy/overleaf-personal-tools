@@ -122,6 +122,11 @@ describe('API source in native Overleaf settings',()=>{
     field.value='vendor/model@v2+fast';field.dispatchEvent(new Event('input'));field.dispatchEvent(new Event('blur'));await flush();
     expect(save).toHaveBeenLastCalledWith(expect.objectContaining({apiModel:'vendor/model@v2+fast'}));
     expect(field.getAttribute('aria-invalid')).toBe('false');ui.update();expect(field.value).toBe('vendor/model@v2+fast');
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    effort.value='high';effort.dispatchEvent(new Event('change'));await flush();
+    expect(model.codex).toMatchObject({apiModel:'vendor/model@v2+fast',apiEffort:'high'});
+    field.value='another-id';field.dispatchEvent(new Event('input'));field.dispatchEvent(new Event('blur'));await flush();
+    expect(model.codex).not.toHaveProperty('apiEffort');expect(effort.value).toBe('');
     select.value='';select.dispatchEvent(new Event('change'));await flush();expect(model.codex).not.toHaveProperty('apiModel');
   });
   it('shows reading budgets only for an API source with project context and keeps hidden controls disabled',async()=>{

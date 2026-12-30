@@ -45,7 +45,7 @@ def options(**extra):
 
 def audit_value(configured=True, result='passed'):
     return {'result': result, 'workspaceConfiguration': {'status': 'configured' if configured else 'unconfigured'},
-            'pythonCopiesMatched': 14, 'pythonCopiesChecked': 14,
+            'pythonCopiesMatched': 15, 'pythonCopiesChecked': 15,
             'errors': ['opaque value SECRET_NOT_FOR_REPORT']}
 
 

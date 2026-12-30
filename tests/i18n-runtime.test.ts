@@ -12,6 +12,15 @@ it.each([
 });
 
 describe('runtime presentation translations', () => {
+  it('localizes owned assistant status and setup guidance without rewriting unrelated details',()=>{
+    const keyError='The API rejected authentication. Check this connection’s key and access.';
+    const translated=translateRuntimeText(keyError,'zh');
+    expect(translated).toContain('API 身份验证失败');
+    expect(translateRuntimeText(translated,'en')).toBe(keyError);
+    expect(translateRuntimeText('Connected to DS v2. Models loaded from this API.','zh')).toContain('已连接 DS v2');
+    expect(translateRuntimeText('The API returned HTTP 503. Check its address, model and compatibility; the request was not retried.','zh')).toContain('HTTP 503，未重复发送');
+    expect(translateRuntimeText('trace\n'+keyError,'zh')).toBe('trace\n'+keyError);
+  });
   it.each([
     ['正在连接账号共享预览项目…', 'Connecting the account’s shared preview project…'],
     ['共享预览项目已连接；本账号的其他项目会自动复用。', 'Shared preview project connected. Other projects for this account will reuse it automatically.'],
@@ -157,4 +166,11 @@ describe('runtime presentation translations', () => {
     expect(translateRuntimeText(source,'en')).toBe(String.raw`Math font declaration \mathCustom (U/研究字体/b/n) does not yet have reliable MathJax support. Use a TeX preview.`);
     expect(translateRuntimeText(source,'zh')).toBe(source);
   });
+});
+
+it('localizes only exact Antigravity connection notices', () => {
+  const text='Sign in to Antigravity with agy login, then check the connection again.';
+  expect(translateRuntimeText(text,'zh')).toContain('运行 agy login');
+  expect(translateRuntimeText(text,'en')).toBe(text);
+  expect(translateRuntimeText('quote: '+text,'zh')).toBe('quote: '+text);
 });

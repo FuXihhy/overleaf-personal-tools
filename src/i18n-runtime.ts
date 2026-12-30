@@ -376,6 +376,60 @@ function translateKnown(text: string, depth: number): string {
   return text;
 }
 
+const externalProviderChinese = new Map<string, string>([
+  ['Sign in to local Codex and try again.', '请先登录本机 Codex，然后重试。'],
+  ['Codex was not found. Install or open the Codex desktop app first.', '未找到 Codex。请先安装或打开 Codex 桌面应用。'],
+  ['Codex request timed out. Try again.', 'Codex 请求超时，请重试。'],
+  ['Codex connection closed.', 'Codex 连接已关闭。'],
+  ['Codex request failed.', 'Codex 请求失败。'],
+  ['Unable to read saved API connections.', '无法读取已保存的 API 连接。'],
+  ['This API connection no longer exists. Choose or configure a connection.', '此 API 连接已不存在，请重新选择或添加连接。'],
+  ['The API rejected authentication. Check this connection’s key and access.', 'API 身份验证失败，请检查此连接的密钥与权限。'],
+  ['This API does not list models. Choose the connection default or enter a model ID manually.', '此 API 不提供模型列表。请选择连接默认模型或手动输入模型 ID。'],
+  ['The API returned no models. Choose the connection default or enter a model ID manually.', 'API 返回的模型列表为空。请选择连接默认模型或手动输入模型 ID。'],
+  ['The API connection failed or timed out. It was not sent again; check the connection before retrying.', 'API 连接失败或超时，未重复发送。请检查连接后重试。'],
+  ['The API returned invalid JSON.', 'API 返回的 JSON 格式无效。'],
+  ['The Overleaf account changed. Refresh this project page before continuing.', 'Overleaf 账号已切换，请刷新项目页面后继续。'],
+  ['The local helper did not report a source folder.', '本机连接程序没有返回源码文件夹位置。'],
+  ['Update the local helper to inspect retained source.', '请更新本机连接程序后再查看保留的源码。'],
+  ['Inspect local versions before clearing retained source.', '请先查看本机版本，再清理保留的源码。'],
+  ['The local helper did not confirm source cleanup.', '本机连接程序尚未确认源码清理结果。'],
+  ['Codex/API helper not detected. See installation instructions in assistant settings.', '未检测到本机 Codex/API 连接程序。请在助手设置中查看安装说明。'],
+  ['The local Codex service was checked; this check did not verify a model inference request.', '本机 Codex 后台已检查；模型调用尚未通过本次检查验证。'],
+  ['Codex account connection timed out. Models will load when the connection recovers.', 'Codex 账号连接超时；恢复连接后即可加载模型列表。'],
+  ['Project synchronization failed. Sync the project cache before retrying; checking the local service does not synchronize the project.', '项目同步失败。请同步项目缓存后重试；本机后台检查不能替代项目同步。'],
+  ['The local connection has not verified project reading tools. Update the helper and check again; Normal context remains available.', '本机连接尚未验证项目读取工具。请更新辅助程序并重新检查；普通上下文仍可使用。'],
+  ['Unable to open API connection settings.', '暂时无法打开 API 连接设置。'],
+  ['An Overleaf account is required to save assistant defaults.', '请登录 Overleaf 后再保存助手默认配置。'],
+  ['The page connection has closed.', '当前页面已断开连接。'],
+  ['Another tab changed the model source. Keep a copy of your draft and refresh this page before editing settings.', '另一个页面更改了模型来源。请保留草稿，刷新本页后再修改设置。'],
+  ['Another tab changed the access mode. Review that setting and keep a copy of your draft before refreshing.', '另一个页面更改了访问模式。请核对该设置，保留草稿后再刷新页面。'],
+  ['Select a supported DeepSeek reasoning effort in Settings. No question was sent.', '请在设置中选择 DeepSeek 支持的思考强度。问题尚未发送。'],
+  ['Invalid API reasoning effort or model source. No question was sent.', 'API 思考强度或模型来源无效。问题尚未发送。'],
+  ['The API rejected this request (HTTP 400). Check model support for the selected reasoning_effort and any requested tools. The question was not sent again.', 'API 拒绝请求（HTTP 400）。请核对模型是否支持所选思考强度和工具，未重复发送。'],
+  ['The API rejected this request (HTTP 422). Check model support for the selected reasoning_effort and any requested tools. The question was not sent again.', 'API 拒绝请求（HTTP 422）。请核对模型是否支持所选思考强度和工具，未重复发送。'],
+  ['Connected to Antigravity CLI.', '已连接本机 Antigravity CLI。'],
+  ['Sign in to Antigravity with agy login, then check the connection again.', '请在终端运行 agy login 登录 Antigravity，然后重新检查连接。'],
+  ['Install the official Antigravity CLI (agy) and run agy login on this computer.', '请先在本机安装官方 Antigravity CLI（agy），再运行 agy login 登录。'],
+  ['Antigravity CLI could not complete the request. Check the connection and model in Settings.', 'Antigravity 未能完成请求，请在设置中检查连接和模型。'],
+  ['Unexpected Antigravity CLI response. Update agy and check the connection again.', 'Antigravity 返回了无法识别的内容。请更新 agy 后重新检查连接。'],
+  ['The selected Antigravity model is unavailable. Choose another model in Settings.', '已选的 Antigravity 模型不可用，请在设置中重新选择。'],
+  ['Antigravity CLI timed out. The question was not sent again.', 'Antigravity 连接超时，未重复发送问题。'],
+  ['Could not list Antigravity models. Update agy and check the connection again.', '无法读取 Antigravity 模型列表，请更新 agy 后重新检查连接。'],
+  ['Antigravity quota or rate limit reached. Try another model or wait before retrying.', '已达到 Antigravity 的用量或频率限制，请更换模型或稍后重试。'],
+  ['This text exceeds the Antigravity model context. Select a shorter passage.', '文本超过 Antigravity 模型的上下文限制，请缩短选区。'],
+  ['The selected source is too large for Antigravity. Use normal context and select a shorter excerpt. Nothing was sent or truncated.', '文稿超出 Antigravity 请求上限，请改为普通上下文并缩短选区。正文未截断，问题未发送。'],
+  ['Antigravity requested a tool outside manuscript chat. The reply was stopped.', 'Antigravity 尝试使用文稿问答范围外的工具，已停止本次回答。'],
+  ['Antigravity request stopped.', '已停止 Antigravity 请求。'],
+]);
+
+const externalProviderEnglish = new Map([...externalProviderChinese].map(([en,zh])=>[zh,en]));
 export function translateRuntimeText(text: string, locale: 'zh' | 'en'): string {
-  return locale === 'en' ? translateKnown(text, 0) : text;
+  if(locale==='zh'){
+    const connected=/^Connected to ([^\r\n]{1,160})\. Models loaded from this API\.$/.exec(text);
+    if(connected)return `已连接 ${connected[1]}，并从此 API 加载了模型列表。`;
+    const status=/^The API returned HTTP (\d{3})\. Check its address, model and compatibility; the request was not retried\.$/.exec(text);
+    if(status)return `API 返回 HTTP ${status[1]}，未重复发送。请检查接口地址、模型与兼容性。`;
+  }
+  return locale === 'en' ? externalProviderEnglish.get(text) ?? translateKnown(text, 0) : externalProviderChinese.get(text) ?? text;
 }

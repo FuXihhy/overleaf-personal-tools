@@ -856,6 +856,28 @@ describe('CodeMirror editor bridge', () => {
     expect(undo(v)).toBe(true);
     expect(v.state.doc.toString()).toBe('\\p');
   });
+  it('excludes completion placeholders from assistant reads but allows deliberate selections at the same offsets', async () => {
+    sourceTab(); configure(); const v = await makeView('\\p');
+    const result = await source(v)(new CompletionContext(v.state, 2, true));
+    const option = result!.options.find(item => item.label === '\\pdv')!;
+    const tab = (shiftKey = false) => v.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey, bubbles: true, cancelable: true }));
+    const read = () => window.dispatchEvent(new Event('opt:request-selection'));
+    events.length = 0;
+    (option.apply as Function)(v, option, 0, 2);
+    read(); tab(); read(); tab(true); read();
+    document.dispatchEvent(new Event('selectionchange')); await tick();
+    const selections = events.filter(e => e.type === 'selection');
+    expect(selections.length).toBeGreaterThanOrEqual(6);
+    expect(selections.every(e => e.selection === null)).toBe(true);
+    const { from, to } = v.state.selection.main;
+    v.dispatch({ selection: EditorSelection.single(from) });
+    v.dispatch({ selection: EditorSelection.single(from, to) }); read();
+    expect(events.filter(e => e.type === 'selection').at(-1).selection.text).toBe('f');
+    const x = v.state.doc.toString().indexOf('x');
+    v.dispatch({ selection: EditorSelection.single(x) }); tab(true);
+    expect(v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to)).toBe('f');
+    read(); expect(events.filter(e => e.type === 'selection').at(-1).selection).toBeNull();
+  });
   it('does not complete in comments and respects its own disable switch', async () => {
     configure(); const v = await makeView('% \\p');
     expect(await source(v)(new CompletionContext(v.state, 4, true))).toBeNull();

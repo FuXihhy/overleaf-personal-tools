@@ -56,6 +56,8 @@ export interface Settings {
   preview: boolean;
   /** Project-local source choices. Omitted preserves the original dependency order. */
   previewSources?: PreviewSourceSetting[];
+  /** Older projects have only a source list. Infer their existing behavior until edited. */
+  previewOrder?: 'document' | 'manual';
   previewEngine: 'mathjax' | 'tex';
   texBackend: 'local' | 'overleaf';
   texCompiler: 'pdflatex' | 'xelatex' | 'lualatex';

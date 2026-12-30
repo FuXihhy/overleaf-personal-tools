@@ -8,6 +8,7 @@ const styles = `
   .ol-cm-math[data-opt-visual-rendered]>:not(.${ownedClass}){display:none!important}
   .ol-cm-math>.${ownedClass}{display:inline-block;color:inherit;line-height:normal;pointer-events:none}
   .ol-cm-math>.${ownedClass}>svg{max-width:none}
+  .ol-cm-math>.${ownedClass} [data-opt-missing]{pointer-events:visiblePainted}
   div.ol-cm-math>.${ownedClass}{max-width:100%;overflow-x:auto;vertical-align:middle}
 `;
 
@@ -24,7 +25,11 @@ function safeSVG(value: string): SVGElement | undefined {
 
 /** Supplements native Visual widgets with the same project-aware renderer as
  * the caret popup. Original children and outer widget events remain intact. */
-export function mountVisualMathRenderer(options: { enabled(): boolean; render: Render }) {
+export function mountVisualMathRenderer(options: {
+  enabled(): boolean;
+  render: Render;
+  diagnose?(body: HTMLElement, result: Result): void;
+}) {
   const snapshots = new Map<string, VisualSnapshot>();
   const cache = new Map<string, Result>();
   const active = new Map<string, { element: HTMLElement; body: HTMLElement; key: string }>();
@@ -97,11 +102,16 @@ export function mountVisualMathRenderer(options: { enabled(): boolean; render: R
         // this widget or reuse its node while the renderer module is loading.
         const stillRequested = requested().get(formula.id);
         if (!options.enabled() || !stillRequested || formulaKey(stillRequested) !== key || currentElement(formula) !== element) continue;
-        if (result.svg && !result.diagnostics.length && !result.unresolvedCommands?.length) {
+        // The tolerant renderer emits one diagnostic per distinct missing
+        // command. Accept only those localized placeholders, never an
+        // incomplete parse or an unrelated error with a partial SVG.
+        const missing=result.unresolvedCommands?.length??0;
+        if (result.svg && result.diagnostics.length===missing) {
           const svg = safeSVG(result.svg);
-          if (svg) {
+          if (svg && (!missing || svg.querySelector('g[data-opt-missing]'))) {
             const body = document.createElement('span'); body.className = ownedClass;
             body.append(document.importNode(svg, true));
+            if(missing)options.diagnose?.(body,result);
             mutate(() => {
               restore(formula.id);
               element.append(body); element.dataset.optVisualRendered = 'true';

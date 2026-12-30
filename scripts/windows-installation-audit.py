@@ -27,7 +27,7 @@ ORIGIN = 'chrome-extension://' + EXTENSION_ID + '/'
 REGISTRY_ROOT = 'Software\\Google\\Chrome\\NativeMessagingHosts\\'
 HOSTS = (
     ('com.overleaf.personal_tools.codex', 'codex-native-host', (
-        'api_provider.py', 'cache_lifecycle.py', 'codex_host.py',
+        'antigravity_cli.py', 'api_provider.py', 'cache_lifecycle.py', 'codex_host.py',
         'context_transport.py', 'desktop_ipc.py', 'desktop_state.py',
         'manuscript_mcp.py', 'platform_utils.py', 'project_context.py',
         'prompt_display.py', 'windows_desktop.py',
@@ -215,7 +215,8 @@ def audit(expected_workspace=None, expected_project_id=None):
     report['codexVersionMatches'] = report['hosts'][0].get('declaredVersion') == report['version'] and bool(report['version'])
     passed = not errors and all(report[key] for key in ('distManifestMatches', 'versionsMatch', 'fixedExtensionIdMatches', 'codexVersionMatches'))
     passed = passed and all(entry['nonempty'] for entry in report['distFiles'].values())
-    passed = passed and report['pythonCopiesChecked'] == report['pythonCopiesMatched'] == 14
+    expected_copies = sum(len(files) for _, _, files in HOSTS)
+    passed = passed and report['pythonCopiesChecked'] == report['pythonCopiesMatched'] == expected_copies
     passed = passed and all(all(host[key] for key in ('registrationMatches', 'fixedOriginMatches', 'manifestMatches', 'launcherPresent')) for host in report['hosts'])
     report['installationResult'] = 'passed' if passed else 'failed'
     workspace = workspace_configuration(expected_workspace, expected_project_id)

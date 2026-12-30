@@ -1,9 +1,14 @@
 import type { ProjectFile, ProjectIndex, Settings } from '../core/types';
-import { getPreviewSources } from '../core/preview-sources';
+import { getPreviewSources, previewSourcesReordered } from '../core/preview-sources';
+import { isDiscoveryName } from './storage';
 import { getLocale, observeLocale, translateRuntimeText } from '../i18n';
 import { codexAccessLabel, panelText, type PanelMessageKey } from './messages';
 import { createExtensionContext, type ExtensionContext } from '../extension-context';
-import { API_BUDGET_LIMITS, codexAccessMode, type APIProfile, type CodexAccessMode, type CodexSettings } from '../codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, API_BUDGET_LIMITS, codexAccessMode, type APIProfile, type CodexAccessMode, type CodexSettings } from '../codex/types';
+import { groupModelVariants } from './model-variants';
+import { chooseModel, codexEffortLevels } from './model-choice';
+import { externalEffort, type EffortChoice } from './external-effort';
+import { switchCodexProvider } from '../codex/provider-preferences';
 import type { CodexBusyMessageBehavior } from '../codex/storage';
 
 export type CodexPanelSettings = CodexSettings;
@@ -41,6 +46,7 @@ export interface PanelActions {
   checkLocal?(): Promise<void>;
   saveCodex?(settings: CodexPanelSettings): Promise<void>;
   defaultsCodex?(): Promise<void>;
+  restoreCodexDefaults?(): Promise<void>;
   checkCodex?(): Promise<void>;
   onSyncProjectCache?(): Promise<string>;
   inspectProjectCache?(): Promise<string>;
@@ -77,6 +83,8 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
   // have no extension runtime and can exercise legacy preference controls.
   const extensionRuntime=context.alive() && typeof chrome!=='undefined' && typeof chrome.runtime?.getManifest==='function';
   const t = (key: PanelMessageKey, params?: Record<string, string | number>) => panelText(locale, key, params);
+  const settingsError=(error:unknown)=>translateRuntimeText(error instanceof Error?error.message:String(error),locale);
+  const technicalFailure=(error:string)=>/^(?:Codex [\w/-]+ failed:|(?:TypeError|Error|SyntaxError|Traceback):)|\n\s*at \S+|[{"'](?:code|message)["']\s*:/.test(error);
   let currentDialog: HTMLElement | null = null;
   let panel: HTMLElement | null = null;
   let statusNode: HTMLElement | null = null;
@@ -84,6 +92,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
   let localStatusNode: HTMLElement | null = null;
   let updateRootControls: (() => void) | undefined;
   let updatePreviewSources: (() => void) | undefined;
+  let updateDiscoveryHint: (() => void) | undefined;
   let active = false;
   let destroyed = false;
   let tabNode: HTMLButtonElement | null = null;
@@ -100,12 +109,14 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
   let codexDraft: CodexPanelSettings | undefined;
   let updateCodexModels: (() => void) | undefined;
   let updateCodexCopyPreferences: (() => void) | undefined;
+  let updateDefaultsSummary: (() => void) | undefined;
   let pendingCodexSave: CodexPanelSettings | undefined;
   let codexSaveTask: Promise<void> | undefined;
   let codexSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let codexSaveError = '';
   let codexDefaultsError = '';
   let codexSyncStatus = '';
+  let codexDefaultsResult: 'codexRestored' | 'codexDefaultsSaved' | undefined;
   const codexPreferenceWrites = new Set<Promise<void>>();
   const pendingActions = new Set<string>();
   let reconnectStatus: 'reconnectEditorPending' | 'reconnectEditorSuccess' | 'reconnectEditorFailure' | 'reconnectEditorNoEditor' | undefined;
@@ -131,12 +142,30 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
   #${PANEL} .opt-stack > button{align-self:flex-start}
   #${PANEL} .opt-select-wide{width:160px;max-width:100%}
   #${PANEL} .opt-disabled-setting{opacity:.5;filter:grayscale(1)}
-  #${PANEL} .opt-codex-select{max-width:240px;width:100%}
+  #${PANEL} .ide-setting-input:has(> .opt-codex-select){width:min(240px,43%);min-width:0}
+  #${PANEL} .opt-codex-select{max-width:240px;width:100%;min-width:0;text-overflow:ellipsis}
   #${PANEL} .opt-api-budget{display:flex;flex-direction:column;gap:12px;min-width:0}
   #${PANEL} .opt-budget-control{max-width:160px;min-width:0}
   #${PANEL} .opt-budget-control input[aria-invalid=true]{border-color:var(--bs-danger,#b92c28)}
   #${PANEL} .opt-budget-error{font-size:14px;line-height:21px;color:var(--bs-danger,#b92c28);margin:4px 0 0}
-  #${PANEL} .opt-codex-instructions{width:100%;min-height:100px;resize:vertical}
+  #${PANEL} .opt-codex-settings{gap:12px;min-width:0;font-size:14px;line-height:21px}
+  #${PANEL} .opt-codex-settings [hidden]{display:none!important}
+  #${PANEL} .opt-codex-settings fieldset{margin:0;border:0;min-width:0;padding:0}
+  #${PANEL} .opt-codex-settings legend{float:none;width:auto;margin:0 0 10px;padding:0 4px;font:inherit;font-weight:600}
+  #${PANEL} .opt-codex-settings .opt-codex-group{min-width:0;display:flex;flex-direction:column;gap:10px}
+  #${PANEL} .opt-codex-settings details{padding:0}
+  #${PANEL} .opt-codex-settings summary{padding:2px 4px;font-weight:600}
+  #${PANEL} .opt-codex-settings details[open] > summary{margin-bottom:8px}
+  #${PANEL} .opt-codex-settings .opt-codex-section{border-block-start:1px solid var(--bs-border-color,#8a96a64d);padding-top:10px}
+  #${PANEL} .opt-codex-settings .opt-note,#${PANEL} .opt-codex-settings .opt-status{font-size:inherit;line-height:inherit}
+  #${PANEL} .opt-codex-settings .opt-status:empty{display:none}
+  #${PANEL} .opt-codex-settings .opt-codex-error-detail{white-space:pre-wrap;overflow-wrap:anywhere;max-height:140px;overflow:auto;margin:0}
+  #${PANEL} .opt-codex-provider-links{display:flex;flex-wrap:wrap;gap:0 12px}
+  #${PANEL} .opt-codex-provider-links button{padding:0;border:0;background:transparent;color:var(--link-color,var(--bs-link-color,inherit));font:inherit;text-decoration:underline;text-underline-offset:2px}
+  #${PANEL} .opt-codex-provider-links button:disabled{opacity:.55}
+  #${PANEL} .opt-codex-settings .opt-actions{align-items:center}
+  #${PANEL} .opt-codex-settings .opt-actions > .opt-status{min-width:0;flex:1 1 200px}
+  #${PANEL} .opt-codex-instructions{width:100%;min-height:64px;resize:vertical}
   #${PANEL} .opt-codex-instructions-row{display:flex;flex-direction:column;align-items:stretch;gap:8px}
   #${PANEL} .opt-codex-instructions-row .ide-setting-input{width:100%}
   #${PANEL} .opt-actions{display:flex;gap:8px;flex-wrap:wrap;padding:0 4px}
@@ -148,11 +177,13 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
   #${PANEL} .opt-support > .opt-actions{grid-column:2;grid-row:1;align-self:start;padding:0;max-width:100%}
   #${PANEL} .opt-support > .opt-actions > .btn{white-space:normal;max-width:100%}
   #${PANEL} .opt-support [data-opt-action=reconnect-editor][aria-disabled=true]{opacity:.65;cursor:wait}
-  #${PANEL} .opt-editor-connection-status{grid-column:1/-1;grid-row:2;padding:0;min-block-size:21px;margin-block-start:4px;color:var(--content-secondary,var(--bs-secondary-color,#6b7280))}
+  #${PANEL} .opt-support > #opt-refresh-description{grid-column:1/-1;padding:0;margin-top:4px}
+  #${PANEL} .opt-editor-connection-status{grid-column:1/-1;padding:0;min-block-size:21px;margin-block-start:4px;color:var(--content-secondary,var(--bs-secondary-color,#6b7280))}
+  #${PANEL} #opt-auto-name[aria-invalid=true]{border-color:var(--bs-danger,#b92c28)}
+  #${PANEL} #opt-auto-name-hint.opt-invalid{color:var(--bs-danger,#b92c28)}
   @container (width < 36rem){
     #${PANEL} #opt-support-details > summary{grid-column:1/-1}
     #${PANEL} .opt-support > .opt-actions{grid-column:1/-1;grid-row:2;justify-self:start;margin-top:8px}
-    #${PANEL} .opt-editor-connection-status{grid-row:3}
   }
   #${PANEL} .opt-note{margin:0;padding:0 4px;font-size:14px;line-height:21px;opacity:.8;overflow-wrap:anywhere}
   #${PANEL} .opt-key-note{opacity:1}
@@ -237,8 +268,15 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
   function scheduleCodexSave(debounce = false) {
     if (!actions.saveCodex || !codexDraft || !available()) return;
     pendingCodexSave = {...codexDraft};
+    if (pendingCodexSave.providerId === ANTIGRAVITY_PROVIDER_ID) {
+      delete pendingCodexSave.apiMaxReadRounds;
+      delete pendingCodexSave.apiMaxToolCalls;
+      delete pendingCodexSave.apiTimeoutSeconds;
+    }
     codexSaveError = '';
     codexSyncStatus = '';
+    codexDefaultsResult=undefined;
+    codexDefaultsError='';
     clearTimeout(codexSaveTimer);
     if (debounce) codexSaveTimer = setTimeout(() => { void flushCodexSave(); }, 350);
     else void flushCodexSave();
@@ -325,9 +363,9 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     button.dataset.optAction = name;
     button.onclick = async event => {
       if (!available() || button.disabled || pendingActions.has(name) || (name==='reconnect-editor' ? false : name.startsWith('codex-') ? getModel().codexBusy : getModel().busy)) return;
-      if (name === 'codex-defaults' && !event.isTrusted &&
-          (extensionRuntime || codexAccessMode(codexDraft) !== 'project' || codexAccessMode(getModel().codex) !== 'project')) return;
-      if(name.startsWith('codex-'))codexSyncStatus='';
+      if ((name === 'codex-defaults' || name==='codex-restore-defaults') && !event.isTrusted &&
+          (extensionRuntime || name==='codex-restore-defaults' || codexAccessMode(codexDraft) !== 'project' || codexAccessMode(getModel().codex) !== 'project')) return;
+      if(name.startsWith('codex-')){codexSyncStatus='';codexDefaultsResult=undefined;codexDefaultsError='';}
       const errorNode = statusNode;
       pendingActions.add(name);
       update();
@@ -353,7 +391,8 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       }
       const actionAvailable = name === 'check-local' ? !!actions.checkLocal
         : name === 'create-cloud' ? !!actions.createCloudProject
-        : name === 'codex-defaults' ? !!actions.defaultsCodex && !codexPreferenceWrites.size
+        : name === 'codex-defaults' ? !!actions.defaultsCodex && !codexPreferenceWrites.size && !pendingActions.has('codex-restore-defaults')
+        : name === 'codex-restore-defaults' ? !!actions.restoreCodexDefaults && !codexPreferenceWrites.size && !pendingActions.has('codex-defaults')
         : name === 'codex-check' ? !!actions.checkCodex
         : name === 'codex-sync-project' ? !!actions.onSyncProjectCache && !pendingCodexSave && !codexSaveTask
           && (model.codex ?? codexDraft)?.enabled === true && (model.codex ?? codexDraft)?.contextMode === 'project'
@@ -400,7 +439,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       const node=document.getElementById(id);
       if(node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
         node.value=value;
-        if(node instanceof HTMLInputElement && node.type==='search')node.dispatchEvent(new Event('input'));
+        if(node instanceof HTMLInputElement && (node.type==='search' || node.id==='opt-auto-name' && invalid==='true'))node.dispatchEvent(new Event('input'));
         if(node instanceof HTMLInputElement && node.type==='number' && invalid!==null){
           node.setAttribute('aria-invalid',invalid);node.dispatchEvent(new Event('input'));
         }
@@ -461,17 +500,32 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     const sourceDetails=element('details');sourceDetails.id='opt-preview-sources';
     sourceDetails.append(element('summary','',t('previewSources')));
     const sourceContent=element('div','opt-preview-sources-content');
-    const sourceDescription=element('div','ide-setting-description',t('previewSourcesDescription'));sourceDescription.id='opt-preview-sources-description';
+    const sourceMode=element('select','ide-dropdown-setting form-select form-select-sm');sourceMode.id='opt-preview-order';
+    sourceMode.append(new Option(t('previewOrderDocument'),'document'),new Option(t('previewOrderManual'),'manual'));
+    const sourceModeRow=row(t('previewOrder'),'',sourceMode);
+    const sourceDescription=sourceModeRow.querySelector<HTMLElement>('.ide-setting-description')!;sourceDescription.id='opt-preview-sources-description';
+    sourceMode.setAttribute('aria-describedby',sourceDescription.id);
+    sourceMode.onchange=()=>{
+      draft.previewOrder=sourceMode.value==='manual'?'manual':'document';
+      draft.previewSources=getPreviewSources(getModel().index,draft).map(({id,enabled})=>({id,enabled}));
+      scheduleSave();
+    };
     const resetSources=element('button','btn btn-secondary btn-sm',t('previewSourcesReset'));resetSources.type='button';resetSources.id='opt-reset-preview-sources';
-    resetSources.onclick=()=>{draft.previewSources=undefined;updatePreviewSources?.();scheduleSave();};
+    resetSources.onclick=()=>{draft.previewSources=undefined;draft.previewOrder=undefined;scheduleSave();};
     const sourceList=element('div','opt-preview-source-list');sourceList.id='opt-preview-source-list';sourceList.setAttribute('role','list');sourceList.setAttribute('aria-describedby',sourceDescription.id);
     let sourceFingerprint='';
     updatePreviewSources=()=>{
       resetSources.disabled=!draft.previewSources?.length;
-      const sources=getPreviewSources(getModel().index,draft);
-      const fingerprint=JSON.stringify(sources);
+      // Preserve the manual ranking when switching back to document order. It
+      // only takes effect again on a move or explicit switch to manual mode.
+      const sources=getPreviewSources(getModel().index,draft).reverse();
+      const manual=previewSourcesReordered(getModel().index,draft);
+      const fingerprint=JSON.stringify([manual,sources]);
       if(fingerprint===sourceFingerprint)return;
       sourceFingerprint=fingerprint;
+      sourceMode.disabled=!sources.length;
+      sourceMode.value=manual?'manual':'document';
+      sourceDescription.textContent=t(manual?'previewSourcesDescription':'previewOrderDescription');
       const focused=document.activeElement instanceof HTMLElement && sourceList.contains(document.activeElement)?document.activeElement:undefined;
       const focusedKey=focused&&focusKey(focused);
       const focusedSource=focused?.closest<HTMLElement>('[data-preview-source]')?.dataset.previewSource;
@@ -481,10 +535,12 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       sources.forEach((source,index)=>{
         const sourceRow=element('div','opt-preview-source-row');sourceRow.setAttribute('role','listitem');sourceRow.dataset.previewSource=source.id;
         const priority=element('span','opt-preview-source-priority',String(index+1));priority.setAttribute('aria-label',t('previewSourcePriority',{number:index+1,count:sources.length}));
+        priority.hidden=!manual;
         const label=element('label','opt-preview-source-label');
         const checkbox=element('input','form-check-input');checkbox.type='checkbox';checkbox.checked=source.enabled;checkbox.dataset.optFocus='preview-source:'+source.id;
         checkbox.setAttribute('aria-label',t('previewSourceEnabled',{name:source.name}));
         checkbox.onchange=()=>{
+          draft.previewOrder=manual?'manual':'document';
           draft.previewSources=getPreviewSources(getModel().index,draft).map(item=>({id:item.id,enabled:item.id===source.id?checkbox.checked:item.enabled}));
           updatePreviewSources?.();
           scheduleSave();
@@ -496,14 +552,14 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
         for(const direction of [-1,1] as const){
           const move=element('button','btn btn-secondary btn-sm',direction===-1?'↑':'↓');move.type='button';
           move.dataset.optFocus=`preview-source-${direction===-1?'up':'down'}:${source.id}`;
-          const description=t(direction===-1?'previewSourceLower':'previewSourceHigher',{name:source.name});
+          const description=t(direction===-1?'previewSourceHigher':'previewSourceLower',{name:source.name});
           move.setAttribute('aria-label',description);move.title=description;move.disabled=direction===-1?index===0:index===sources.length-1;
           move.onclick=()=>{
             const preferences=getPreviewSources(getModel().index,draft).map(item=>({id:item.id,enabled:item.enabled}));
-            const from=preferences.findIndex(item=>item.id===source.id);const to=from+direction;
+            const from=preferences.findIndex(item=>item.id===source.id);const to=from-direction;
             if(from<0||to<0||to>=preferences.length)return;
             [preferences[from],preferences[to]]=[preferences[to],preferences[from]];
-            draft.previewSources=preferences;updatePreviewSources?.();scheduleSave();
+            draft.previewOrder='manual';draft.previewSources=preferences;scheduleSave();
           };
           order.append(move);
         }
@@ -517,7 +573,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       }
       sourceList.scrollTop=scrollTop;
     };
-    sourceContent.append(sourceDescription,sourceList,resetSources);sourceDetails.append(sourceContent);section.append(sourceDetails);
+    sourceContent.append(sourceModeRow,sourceList,resetSources);sourceDetails.append(sourceContent);section.append(sourceDetails);
     const tex=element('div','opt-stack');tex.id='opt-tex-settings';
     const backend=element('select','ide-dropdown-setting form-select form-select-sm');backend.id='opt-tex-backend';
     backend.append(new Option(t('overleaf'),'overleaf'),new Option(t('local'),'local'));
@@ -605,9 +661,63 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     section.append(row(t('extraTitle'),t('extraDescription'),mode));
     const auto=element('input','form-control form-control-sm'); auto.id='opt-auto-name'; auto.type='text'; auto.maxLength=128; auto.value=draft.autoFileName;
     auto.autocapitalize='off';auto.setAttribute('autocorrect','off');auto.spellcheck=false;
-    auto.oninput=()=>{draft.autoFileName=auto.value.trim();scheduleSave(true);};
-    auto.onblur=()=>{void flushSave();};
     const autoRow=row(t('autoNameTitle'),t('autoNameDescription'),auto);
+    const autoHint=autoRow.querySelector<HTMLElement>('.ide-setting-description')!;
+    autoHint.id='opt-auto-name-hint';autoHint.setAttribute('aria-live','polite');
+    auto.setAttribute('aria-describedby',autoHint.id);
+    let beforeTyping: { name: string; pending?: Settings } | undefined;
+    let indexedFiles: ProjectFile[] | undefined;
+    const names=new Map<string,number>();
+    const validateName=()=>{
+      const files=getModel().files;
+      if(indexedFiles!==files){
+        indexedFiles=files;names.clear();
+        for(const {path} of files){
+          const base=path.slice(path.lastIndexOf('/')+1);
+          names.set(base,(names.get(base)??0)+1);
+        }
+      }
+      const name=auto.value.trim();
+      const valid=isDiscoveryName(name);
+      const count=names.get(name)??0;
+      auto.setCustomValidity(valid?'':t('autoNameInvalid'));
+      auto.setAttribute('aria-invalid',String(!valid));
+      autoHint.classList.toggle('opt-invalid',!valid);
+      const hint=t(!valid?'autoNameInvalid':count>1?'autoNameMultiple':
+        !count && files.length?'autoNameMissing':'autoNameDescription');
+      if(autoHint.textContent!==hint)autoHint.textContent=hint;
+      return {name,valid,count};
+    };
+    updateDiscoveryHint=()=>{if(indexedFiles!==getModel().files)validateName();};
+    auto.oninput=()=>{
+      beforeTyping??={name:draft.autoFileName,pending:pendingSave};
+      const {name,valid,count}=validateName();
+      // A folder prefix is not a completed file name. Treat unmatched
+      // extensionless input as provisional until focus leaves the field.
+      if(!valid || !count && !/\.[^.]+$/.test(name)){
+        if(draft.autoFileName!==beforeTyping.name){
+          draft.autoFileName=beforeTyping.name;
+          if(saveTimer && !saveTask && getModel().settings.autoFileName===beforeTyping.name){
+            clearTimeout(saveTimer);saveTimer=undefined;pendingSave=beforeTyping.pending;
+          } else {
+            // A pause may already have persisted a plausible prefix such
+            // as "config.sty" in "config.sty/defs.tex". Restore the value
+            // from before this edit, serialized after any write in flight.
+            scheduleSave();
+          }
+        }
+        return;
+      }
+      draft.autoFileName=name;scheduleSave(true);
+    };
+    auto.onblur=()=>{
+      const {name,valid}=validateName();
+      if(beforeTyping && valid && draft.autoFileName!==name){
+        draft.autoFileName=name;scheduleSave();
+      }
+      beforeTyping=undefined;
+      void flushSave();
+    };
     section.append(autoRow);
     const fileSection=element('div','opt-file-picker'); fileSection.id='opt-file-picker';
     const selectedFiles=element('div','opt-selected-files'); selectedFiles.id='opt-selected-files';
@@ -654,7 +764,10 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     const changeMode=()=>{draft.extraFilesMode=mode.value as Settings['extraFilesMode'];autoRow.hidden=mode.value!=='auto';fileSection.hidden=mode.value!=='manual';};
     mode.onchange=()=>{changeMode();scheduleSave();};changeMode();
     const buttons=element('div','opt-actions');
-    const defaults=actionButton(t('defaults'),'defaults',()=>withSavedSettings(()=>actions.defaults(copySettings(draft))));
+    const defaults=actionButton(t('defaults'),'defaults',async()=>{
+      if(!autoRow.hidden && !auto.reportValidity())return;
+      await withSavedSettings(()=>actions.defaults(copySettings(draft)));
+    });
     defaults.setAttribute('aria-describedby','opt-defaults-description');
     const retry=actionButton(t('retrySave'),'retry-save',()=>flushSave());retry.hidden=!saveError;
     buttons.append(defaults,retry);
@@ -676,11 +789,10 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       }
       if(available())updateActionButtons();
     },true);
-    reconnect.setAttribute('aria-describedby','opt-editor-connection-status');
+    reconnect.setAttribute('aria-describedby','opt-refresh-description opt-editor-connection-status');
     const refreshActions=element('div','opt-actions');refreshActions.append(refresh,reconnect);
-    detailsNode.append(refreshDescription);
     const reconnectNote=element('div','opt-status opt-editor-connection-status');reconnectNote.id='opt-editor-connection-status';reconnectNote.setAttribute('role','status');reconnectNote.setAttribute('aria-live','polite');reconnectNote.setAttribute('aria-atomic','true');
-    const support=element('div','opt-support');support.append(detailsNode,refreshActions,reconnectNote);section.append(support);
+    const support=element('div','opt-support');support.append(detailsNode,refreshActions,refreshDescription,reconnectNote);section.append(support);
     panel.append(section);
     update();
     restoreUiState(uiState);
@@ -693,33 +805,51 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       enabled:true,model:'',effort:'',instructions:'',contextMode:'project',...model.codex,
     };
     panel.replaceChildren();
-    detailsNode=null;localStatusNode=null;updateRootControls=undefined;updatePreviewSources=undefined;
-    const section=element('div','ide-settings-section');
+    detailsNode=null;localStatusNode=null;updateRootControls=undefined;updatePreviewSources=undefined;updateDiscoveryHint=undefined;
+    const section=element('div','ide-settings-section opt-codex-settings');
+    const connection=element('fieldset');
+    connection.id='opt-codex-connection';
+    const modelControls=element('div','opt-codex-group');
+    connection.append(element('legend','',t('codexModelSection')),modelControls);
+    const disclosure=(id:string,title:PanelMessageKey,open=false)=>{
+      const details=element('details','opt-codex-section');
+      details.id=id;details.open=open;
+      const group=element('div','opt-codex-group');
+      details.append(element('summary','',t(title)),group);
+      section.append(details);
+      return group;
+    };
+    section.append(connection);
+    const conversation=disclosure('opt-codex-conversation','codexConversationSection');
+    const project=disclosure('opt-codex-project','codexContextSection',true);
     const enabled=element('input','form-check-input');enabled.type='checkbox';enabled.id='opt-codex-enabled';enabled.checked=codexDraft.enabled;
     enabled.onchange=()=>{codexDraft!.enabled=enabled.checked;scheduleCodexSave();};
     const toggle=element('div','form-switch');toggle.append(enabled);
-    section.append(row(t('codexEnabled'),t('codexEnabledDescription'),toggle));
+    modelControls.append(row(t('codexEnabled'),t('codexEnabledDescription'),toggle));
 
     const providerSelect=element('select','ide-dropdown-setting form-select form-select-sm opt-codex-select');providerSelect.id='opt-codex-provider';
-    const providerControls=element('div','opt-stack');
-    const providerButtons=element('div','opt-actions');
-    providerButtons.append(
-      actionButton(t('codexManageProviders'),'codex-manage-providers',async()=>{await actions.manageCodexProviders?.();}),
-      actionButton(t('codexRefreshProviders'),'codex-refresh-providers',async()=>{await actions.refreshCodexProviders?.();update();}),
-    );
-    providerControls.append(providerSelect,providerButtons);
-    section.append(row(t('codexProvider'),t('codexProviderDescription'),providerControls));
+    const providerButtons=element('div','opt-codex-provider-links');
+    const manageProviders=actionButton(t('codexManageProviders'),'codex-manage-providers',async()=>{await actions.manageCodexProviders?.();});
+    const refreshProviders=actionButton(t('codexRefreshProviders'),'codex-refresh-providers',async()=>{await actions.refreshCodexProviders?.();update();});
+    manageProviders.className=refreshProviders.className='btn btn-link btn-sm';
+    providerButtons.append(manageProviders,refreshProviders);
+    const providerRow=row(t('codexProvider'),t('codexProviderDescription'),providerSelect);
+    const providerDescription=providerRow.querySelector<HTMLElement>('.ide-setting-description')!;
+    providerDescription.id='opt-codex-provider-description';
+    providerDescription.after(providerButtons);
+    modelControls.append(providerRow);
     const apiDetails=element('p','opt-note');apiDetails.id='opt-codex-api-details';
-    section.append(apiDetails);
-    const setupNote=element('p','opt-note');
+    modelControls.append(apiDetails);
+    const setupNote=element('p','opt-note');setupNote.id='opt-codex-setup';
+    const usesAPIConnection=()=>!!codexDraft!.providerId && codexDraft!.providerId!==ANTIGRAVITY_PROVIDER_ID;
     let providerFingerprint='';
     providerSelect.onchange=event=>{
       if(extensionRuntime && !event.isTrusted){providerSelect.value=codexDraft!.providerId || '';return;}
-      delete codexDraft!.apiModel;customModelEditing=false;
-      // Switching back from an API connection requires an explicit new opt-in.
-      delete codexDraft!.accessMode;
-      if(providerSelect.value)codexDraft!.providerId=providerSelect.value;
-      else delete codexDraft!.providerId;
+      codexDraft=switchCodexProvider(codexDraft!,providerSelect.value);
+      effortAdjusted=false;
+      customModelEditing=false;
+      apiModelID.removeAttribute('aria-invalid');apiModelHint.textContent=t('codexAPIModelIDDescription');
+      for(const reset of resetBudgetInputs)reset();
       scheduleCodexSave();
     };
 
@@ -729,10 +859,10 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     position.onchange=async()=>{
       const previous=getModel().codexPanelPosition || 'left';position.disabled=true;
       try{await saveCodexPreference(()=>actions.setCodexPosition?.(position.value as 'left'|'right'));}
-      catch(error){position.value=previous;if(statusNode)statusNode.textContent=String(error);}
+      catch(error){position.value=previous;if(statusNode)statusNode.textContent=settingsError(error);}
       finally{position.disabled=!actions.setCodexPosition;}
     };
-    section.append(row(t('codexPosition'),t('codexPositionDescription'),position));
+    conversation.append(row(t('codexPosition'),t('codexPositionDescription'),position));
 
     const busyBehavior=element('select','ide-dropdown-setting form-select form-select-sm');busyBehavior.id='opt-codex-busy-message-behavior';
     busyBehavior.append(new Option(t('codexBusyMessageQueue'),'queue'),new Option(t('codexBusyMessageSteer'),'steer'));
@@ -740,13 +870,13 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     busyBehavior.onchange=async()=>{
       const previous=getModel().codexBusyMessageBehavior==='steer'?'steer':'queue';busyBehavior.disabled=true;
       try{await saveCodexPreference(()=>actions.setCodexBusyMessageBehavior?.(busyBehavior.value==='steer'?'steer':'queue'));}
-      catch(error){busyBehavior.value=previous;if(statusNode)statusNode.textContent=String(error);}
+      catch(error){busyBehavior.value=previous;if(statusNode)statusNode.textContent=settingsError(error);}
       finally{busyBehavior.disabled=!actions.setCodexBusyMessageBehavior;}
     };
     const busyBehaviorRow=row(t('codexBusyMessageBehavior'),t('codexBusyMessageDescription'),busyBehavior);
     const busyBehaviorDescription=busyBehaviorRow.querySelector<HTMLElement>('.ide-setting-description')!;
     busyBehaviorDescription.id='opt-codex-busy-message-description';busyBehavior.setAttribute('aria-describedby',busyBehaviorDescription.id);
-    section.append(busyBehaviorRow);
+    conversation.append(busyBehaviorRow);
 
     const askForTitle = element('input', 'form-check-input');
     askForTitle.type = 'checkbox'; askForTitle.id = 'opt-codex-ask-for-title';
@@ -763,10 +893,10 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       const previous = getModel().codexAskForTitle === true;
       askForTitle.disabled = true;
       try { await saveCodexPreference(() => actions.setCodexAskForTitle?.(askForTitle.checked)); }
-      catch (error) { askForTitle.checked = previous; if (statusNode) statusNode.textContent = String(error); }
+      catch (error) { askForTitle.checked = previous; if (statusNode) statusNode.textContent = settingsError(error); }
       finally { askForTitle.disabled = !actions.setCodexAskForTitle; }
     };
-    section.append(titleRow);
+    conversation.append(titleRow);
 
     const clickToCopy=element('input','form-check-input');clickToCopy.type='checkbox';clickToCopy.id='opt-codex-click-to-copy';
     clickToCopy.setAttribute('aria-label',t('codexClickToCopy'));
@@ -789,18 +919,18 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       if(clickToCopy.disabled)return;
       const previous=getModel().codexClickToCopy===true;clickSaving=true;refreshCopyPreferences();
       try{await saveCodexPreference(()=>actions.setCodexClickToCopy?.(clickToCopy.checked));}
-      catch(error){clickToCopy.checked=previous;if(statusNode)statusNode.textContent=String(error);}
+      catch(error){clickToCopy.checked=previous;if(statusNode)statusNode.textContent=settingsError(error);}
       finally{clickSaving=false;refreshCopyPreferences();}
     };
     copyToast.onchange=async()=>{
       if(copyToast.disabled)return;
       const previous=getModel().codexCopyToast===true;toastSaving=true;refreshCopyPreferences();
       try{await saveCodexPreference(()=>actions.setCodexCopyToast?.(copyToast.checked));}
-      catch(error){copyToast.checked=previous;if(statusNode)statusNode.textContent=String(error);}
+      catch(error){copyToast.checked=previous;if(statusNode)statusNode.textContent=settingsError(error);}
       finally{toastSaving=false;refreshCopyPreferences();}
     };
     refreshCopyPreferences();
-    section.append(row(t('codexClickToCopy'),t('codexClickToCopyDescription'),clickToggle),toastRow);
+    conversation.append(row(t('codexClickToCopy'),t('codexClickToCopyDescription'),clickToggle),toastRow);
 
     const modelSelect=element('select','ide-dropdown-setting form-select form-select-sm opt-codex-select');modelSelect.id='opt-codex-model';
     const modelRow=row(t('codexModel'),t('codexModelDescription'),modelSelect);
@@ -813,42 +943,81 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     const apiModelHint=apiModelRow.querySelector<HTMLElement>('.ide-setting-description')!;
     apiModelHint.id='opt-codex-api-model-description';apiModelID.setAttribute('aria-describedby',apiModelHint.id);
     let customModelEditing=false;
+    let effortAdjusted=false;
+    function selectModel(value:string,manualId=false) {
+      const state=getModel();
+      const profile=state.codexProviders?.find(item=>item.id===codexDraft!.providerId);
+      const models=state.codex?.providerId===codexDraft!.providerId ? state.codexModels ?? [] : [];
+      const choice=chooseModel(codexDraft!,value,models,profile,manualId);
+      codexDraft=choice.next;
+      effortAdjusted=choice.unavailable;
+    }
     const saveAPIModel=()=>{
       const value=apiModelID.value.trim();
       if(!/^[A-Za-z0-9._:/@+\-]{1,128}$/.test(value))return false;
-      codexDraft!.apiModel=value;scheduleCodexSave(true);return true;
+      if(codexDraft!.apiModel!==value)selectModel(value,true);
+      scheduleCodexSave(true);return true;
     };
     apiModelID.oninput=()=>{apiModelID.removeAttribute('aria-invalid');apiModelHint.textContent=t('codexAPIModelIDDescription');};
-    apiModelID.onblur=()=>{const valid=saveAPIModel();apiModelID.setAttribute('aria-invalid',String(!valid));apiModelHint.textContent=t(valid?'codexAPIModelIDDescription':'codexAPIModelInvalid');if(valid)void flushCodexSave();};
+    apiModelID.onblur=()=>{if(!usesAPIConnection())return;const valid=saveAPIModel();apiModelID.setAttribute('aria-invalid',String(!valid));apiModelHint.textContent=t(valid?'codexAPIModelIDDescription':'codexAPIModelInvalid');if(valid)void flushCodexSave();};
     const effort=element('select','ide-dropdown-setting form-select form-select-sm');effort.id='opt-codex-effort';
     let effortFingerprint='';
     const effortLabels: Record<string, PanelMessageKey> = {none:'codexEffortNone',minimal:'codexEffortMinimal',low:'codexEffortLow',medium:'codexEffortMedium',high:'codexEffortHigh',xhigh:'codexEffortXhigh',max:'codexEffortMax',ultra:'codexEffortUltra'};
-    const updateEfforts=()=>{
-      const selected=getModel().codexModels?.find(model=>model.id===codexDraft!.model);
-      const supported=selected?.efforts?.filter(value=>value in effortLabels);
-      const values=supported?.length ? [...new Set(supported)] : ['low','medium','high','xhigh'];
-      const fingerprint=JSON.stringify([values,codexDraft!.effort,locale]);
+    const effortRow=row(t('codexEffort'),t('codexEffortDescription'),effort);
+    const effortHint=effortRow.querySelector<HTMLElement>('.ide-setting-description')!;
+    effortHint.id='opt-codex-effort-description';effort.setAttribute('aria-describedby',effortHint.id);
+    effortHint.setAttribute('aria-live','polite');
+    let variants: EffortChoice['variants'];
+    const updateEfforts=(external?:EffortChoice)=>{
+      const levels=external?.levels ?? codexEffortLevels(getModel().codexModels ?? [],codexDraft!.model);
+      const value=external?.value ?? codexDraft!.effort;
+      variants=external?.variants;
+      const disabled=levels.length<2;
+      effort.classList.toggle('opt-codex-select',!!external);
+      effort.disabled=disabled;
+      effortRow.classList.toggle('opt-disabled-setting',disabled);
+      const fingerprint=JSON.stringify([levels,value,external?.hint,external?.emptyLabel,!!external,locale,effortAdjusted]);
       if(fingerprint===effortFingerprint)return;
       effortFingerprint=fingerprint;
-      effort.replaceChildren(new Option(t('codexDefaultEffort'),''));
-      for(const value of values)effort.append(new Option(t(effortLabels[value]),value));
-      if(codexDraft!.effort && !values.includes(codexDraft!.effort)){
-        const value=codexDraft!.effort;
-        effort.append(new Option((effortLabels[value]?t(effortLabels[value]):value)+' · '+t('codexEffortUnavailable'),value));
+      const options=levels.map(level=>{
+        const label=!level ? external?.emptyLabel ?? 'codexDefaultEffort' :
+          level==='none' && external && !variants ? 'codexEffortAPINone' : effortLabels[level];
+        return new Option(t(label),level);
+      });
+      if(value && !levels.includes(value)){
+        options.push(new Option((effortLabels[value]?t(effortLabels[value]):value)+' · '+t('codexEffortUnavailable'),value));
       }
-      effort.value=codexDraft!.effort;
+      effort.replaceChildren(...options);
+      effort.value=value;
+      effortHint.textContent=effortAdjusted
+        ? t('codexEffortAdjusted',{level:effort.selectedOptions[0].text})
+        : t(external?.hint ?? 'codexEffortDescription');
     };
-    effort.onchange=()=>{codexDraft!.effort=effort.value;scheduleCodexSave();};
-    modelSelect.onchange=()=>{
-      if(codexDraft!.providerId){
-        customModelEditing=modelSelect.value==='__custom__';
-        apiModelRow.hidden=!customModelEditing;
-        if(customModelEditing){apiModelID.value=codexDraft!.apiModel || '';apiModelID.focus();return;}
-        if(modelSelect.value)codexDraft!.apiModel=modelSelect.value;else delete codexDraft!.apiModel;
-      } else {codexDraft!.model=modelSelect.value;updateEfforts();}
+    effort.onchange=()=>{
+      if(effort.disabled)return;
+      effortAdjusted=false;
+      if(!codexDraft!.providerId)codexDraft!.effort=effort.value;
+      else if(variants){
+        const variant=variants.find(item=>item.effort===effort.value);
+        if(!variant)return;
+        codexDraft!.apiModel=variant.id;
+        delete codexDraft!.apiEffort;
+      }else if(usesAPIConnection()){
+        if(effort.value)codexDraft!.apiEffort=effort.value;
+        else delete codexDraft!.apiEffort;
+      }else return;
       scheduleCodexSave();
     };
-    const effortRow=row(t('codexEffort'),t('codexEffortDescription'),effort);
+    modelSelect.onchange=()=>{
+      if(codexDraft!.providerId){
+        customModelEditing=usesAPIConnection() && modelSelect.value==='__custom__';
+        apiModelRow.hidden=!customModelEditing;
+        if(customModelEditing){apiModelID.value=codexDraft!.apiModel || '';apiModelID.focus();return;}
+      }
+      selectModel(modelSelect.value);
+      if(!codexDraft!.providerId)updateEfforts();
+      scheduleCodexSave();
+    };
     const access=element('select','ide-dropdown-setting form-select form-select-sm');access.id='opt-codex-access-mode';
     const accessDescriptions: Record<CodexAccessMode, PanelMessageKey> = {
       project: 'codexAccessProjectDescription',
@@ -861,6 +1030,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     accessHint.id='opt-codex-access-mode-description';accessHint.setAttribute('aria-live','polite');
     access.setAttribute('aria-describedby',accessHint.id);
     const defaultsNote=element('p','opt-note',t('codexDefaultsDescription'));defaultsNote.id='opt-codex-defaults-description';
+    const defaultsSummary=element('p','opt-note');defaultsSummary.id='opt-codex-defaults-summary';
     const accessDefaults=element('span','',(locale==='en'?' ':'')+t('codexAccessDefaults'));defaultsNote.append(accessDefaults);
     const updateAccess=()=>{
       const mode=codexAccessMode(codexDraft);
@@ -884,68 +1054,91 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     updateCodexModels=()=>{
       updateBudget();updateAccess();
       const current=getModel();
-      const profiles=current.codexProviders ?? [];
-      const providerKey=JSON.stringify([profiles,codexDraft!.providerId,locale]);
+      const providerId=codexDraft!.providerId;
+      const antigravity=providerId===ANTIGRAVITY_PROVIDER_ID;
+      const api=usesAPIConnection();
+      const profiles=(current.codexProviders ?? []).filter(profile=>profile.id.toLowerCase()!==ANTIGRAVITY_PROVIDER_ID);
+      const profile=profiles.find(value=>value.id===providerId);
+      const restoredMode=providerId ? codexAccessMode(switchCodexProvider(codexDraft!,'')) : 'project';
+      providerDescription.textContent=providerId ? t('codexRestoreAccess',{mode:codexAccessLabel(locale,restoredMode)}) : t('codexProviderDescription');
+      refreshProviders.hidden=!api;
+      const providerKey=JSON.stringify([profiles,providerId,locale]);
       if(providerFingerprint!==providerKey){
-        providerFingerprint=providerKey;providerSelect.replaceChildren(new Option(t('codexProviderDefault'),''));
+        providerFingerprint=providerKey;
+        providerSelect.replaceChildren(new Option(t('codexProviderDefault'),''),new Option('Antigravity',ANTIGRAVITY_PROVIDER_ID));
         for(const profile of profiles)providerSelect.append(new Option(profile.name,profile.id));
-        if(codexDraft!.providerId && !profiles.some(profile=>profile.id===codexDraft!.providerId))providerSelect.append(new Option(t('codexProviderMissing'),codexDraft!.providerId));
-        providerSelect.value=codexDraft!.providerId || '';
+        if(api && !profile)providerSelect.append(new Option(t('codexProviderMissing'),providerId));
+        providerSelect.value=providerId || '';
+        providerSelect.setAttribute('aria-describedby',[providerDescription.id,providerId && apiDetails.id,setupNote.id].filter(Boolean).join(' '));
       }
       providerSelect.disabled=!!current.codexBusy || !actions.saveCodex;
       enabled.disabled=!!current.codexBusy || !actions.saveCodex;
-      const sourceChanged=(codexDraft!.providerId || '')!==(current.codex?.providerId || '');
+      const sourceChanged=(providerId || '')!==(current.codex?.providerId || '');
       const check=panel?.querySelector<HTMLButtonElement>('[data-opt-action=codex-check]');if(check)check.disabled ||= sourceChanged;
-      const custom=!!codexDraft!.providerId,profile=profiles.find(value=>value.id===codexDraft!.providerId);
-      modelRow.hidden=false;effortRow.hidden=custom;apiDetails.hidden=!custom;
-      apiDetails.textContent=profile ? `${profile.model} · ${profile.baseUrl}` : current.codexProvidersError || t('codexProviderMissing');
-      setupNote.textContent=t(custom?'codexAPISetup':'codexSetup');
+      modelRow.hidden=false;apiDetails.hidden=!providerId;
+      apiDetails.textContent=antigravity ? t('codexAntigravityConnection') :
+        profile ? [codexDraft!.apiModel && t('codexSelectedAPIModel',{model:codexDraft!.apiModel}),t('codexAPIDefaultModel',{model:profile.model}),profile.baseUrl].filter(Boolean).join(' · ') :
+          current.codexProvidersError ? translateRuntimeText(current.codexProvidersError,locale) : t('codexProviderMissing');
+      setupNote.textContent=t(antigravity?'codexAntigravitySetup':api?'codexAPISetup':'codexSetup');
       const models=sourceChanged ? [] : current.codexModels ?? [];
-      const loading=!!current.codexModelsLoading || codexOpenLoading;
+      const loading=sourceChanged || !!current.codexModelsLoading || codexOpenLoading;
       const error=current.codexModelsError || codexOpenError;
-      modelSelect.disabled=!custom && loading && models.length===0;
+      const selectedModel=providerId ? codexDraft!.apiModel || '' : codexDraft!.model;
+      const groups=providerId ? groupModelVariants(models) : [];
+      const effectiveId=selectedModel || profile?.model;
+      const selectedGroup=groups.find(group=>group.id===effectiveId || group.variants.some(item=>item.id===effectiveId));
+      const modelValue=selectedModel && selectedGroup ? selectedGroup.id : selectedModel;
+      const unlisted=!!selectedModel && !models.some(value=>value.id===selectedModel);
+      modelSelect.disabled=!api && loading && models.length===0;
       modelSelect.setAttribute('aria-busy',String(loading));
-      modelDescription.textContent=loading ? t('codexModelsLoading') : error ? translateRuntimeText(error,locale) : custom ? t('codexAPIModelDescription') : models.length ? t('codexModelDescription') : t('codexModelsEmpty');
-      updateEfforts();
-      const selectedModel=custom ? codexDraft!.apiModel || '' : codexDraft!.model;
-      const unlisted=custom && !!selectedModel && !models.some(value=>value.id===selectedModel);
-      apiModelRow.hidden=!custom || !(customModelEditing || unlisted);
-      apiModelID.disabled=!custom || !!current.codexBusy || !actions.saveCodex;
+      modelDescription.textContent=loading ? t('codexModelsLoading') : error ? technicalFailure(error)?t('codexModelsEmpty'):settingsError(error) :
+        api ? t('codexAPIModelDescription') : !models.length ? t('codexModelsEmpty') :
+        antigravity && unlisted ? t('codexAntigravityModelMissing') :
+        t(antigravity?'codexAntigravityModelDescription':'codexModelDescription');
+      updateEfforts(providerId ? externalEffort(codexDraft!,selectedGroup,profile) : undefined);
+      apiModelRow.hidden=!api || !(customModelEditing || unlisted);
+      apiModelID.disabled=!api || !!current.codexBusy || !actions.saveCodex;
       if(!customModelEditing && document.activeElement!==apiModelID)apiModelID.value=codexDraft!.apiModel || '';
-      const fingerprint=JSON.stringify([models,selectedModel,custom,profile?.model,customModelEditing,locale]);
+      const fingerprint=JSON.stringify([models,modelValue,providerId,profile?.model,customModelEditing,locale]);
       if(fingerprint===modelFingerprint)return;
       modelFingerprint=fingerprint;
-      modelSelect.replaceChildren(new Option(custom ? t('codexAPIDefaultModel',{model:profile?.model || '—'}) : t('codexDefaultModel'),''));
+      const defaultGroup=profile && groups.find(group=>group.variants.some(item=>item.id===profile.model));
+      const defaultModel=api ? t('codexAPIDefaultModel',{model:defaultGroup?.displayName || profile?.model || '—'}) :
+        t(antigravity?'codexAntigravityDefaultModel':'codexDefaultModel');
+      modelSelect.replaceChildren(new Option(defaultModel,''));
       const seen=new Set<string>();
-      for(const model of models){
+      for(const model of providerId ? groups : models){
         if(!model.id || seen.has(model.id))continue;
         seen.add(model.id);modelSelect.append(new Option(model.displayName||model.id,model.id));
       }
-      if(custom){
+      if(api){
         modelSelect.append(new Option(t('codexAPICustomModel'),'__custom__'));
-        modelSelect.value=customModelEditing || unlisted ? '__custom__' : selectedModel;
+        modelSelect.value=customModelEditing || unlisted ? '__custom__' : modelValue;
       } else {
-        if(selectedModel && !seen.has(selectedModel))modelSelect.append(new Option(selectedModel,selectedModel));
-        modelSelect.value=selectedModel;
+        if(unlisted)modelSelect.append(new Option(selectedModel,selectedModel));
+        modelSelect.value=modelValue;
       }
     };
-    updateCodexModels();
-    apiDetails.after(modelRow,apiModelRow,effortRow,accessRow);
+    providerRow.after(modelRow,apiModelRow,effortRow,accessRow);
 
-    const scope=element('select','ide-dropdown-setting form-select form-select-sm');scope.id='opt-codex-context';
+    const scope=element('select','ide-dropdown-setting form-select form-select-sm opt-codex-select');scope.id='opt-codex-context';
     scope.append(new Option(t('codexContextNormal'),'selection'),new Option(t('codexContextOnDemand'),'project'),new Option(t('codexContextPersistent'),'persistent'));
     scope.value=codexDraft.contextMode==='selection'?'selection':codexDraft.cacheMode==='persistent'?'persistent':'project';
     scope.onchange=()=>{codexDraft!.contextMode=scope.value==='selection'?'selection':'project';codexDraft!.cacheMode=scope.value==='selection'?'normal':scope.value==='persistent'?'persistent':'on-demand';scheduleCodexSave();};
-    section.append(row(t('codexContext'),t('codexContextDescription'),scope));
-    const retention=element('p','opt-note',t('codexCacheRetention'));section.append(retention);
+    project.append(row(t('codexContext'),t('codexContextDescription'),scope));
+    const retention=element('details');retention.id='opt-codex-retention';
+    retention.append(element('summary','',t('codexCacheModes')),element('p','opt-note',t('codexCacheRetention')));
+    project.append(retention);
 
-    const budget=element('div','opt-api-budget');budget.id='opt-codex-api-budget';
+    const budget=element('details');budget.id='opt-codex-api-budget';
     budget.setAttribute('role','group');budget.setAttribute('aria-labelledby','opt-codex-api-budget-title');
-    const budgetTitle=element('p','opt-note');budgetTitle.id='opt-codex-api-budget-title';
-    budgetTitle.append(element('strong','',t('codexAPIBudget')));
+    const budgetTitle=element('summary','',t('codexAPIBudget'));budgetTitle.id='opt-codex-api-budget-title';
     const budgetNote=element('p','opt-note',t('codexAPIBudgetDescription'));budgetNote.id='opt-codex-api-budget-description';
-    budget.append(budgetTitle,budgetNote);
+    const budgetFields=element('div','opt-api-budget');
+    budget.append(budgetTitle,budgetFields);
+    budgetFields.append(budgetNote);
     const budgetInputs:HTMLInputElement[]=[];
+    const resetBudgetInputs:Array<()=>void>=[];
     for(const [key,id,title,description] of [
       ['apiMaxReadRounds','opt-codex-api-read-rounds','codexAPIReadRounds','codexAPIReadRoundsDescription'],
       ['apiMaxToolCalls','opt-codex-api-tool-calls','codexAPIToolCalls','codexAPIToolCallsDescription'],
@@ -958,6 +1151,10 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       input.value=String(codexDraft[key] ?? limits.default);
       const control=element('div','opt-budget-control');
       const error=element('p','opt-budget-error',t('codexAPIBudgetInvalid',limits));
+      resetBudgetInputs.push(()=>{
+        input.value=String(codexDraft![key] ?? limits.default);
+        input.removeAttribute('aria-invalid');error.hidden=true;
+      });
       error.id=id+'-error';error.hidden=true;error.setAttribute('aria-live','polite');
       control.append(input,error);
       const setting=row(t(title),t(description,limits),control);
@@ -973,40 +1170,40 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
         if(codexDraft![key]===input.valueAsNumber)return;
         codexDraft![key]=input.valueAsNumber;scheduleCodexSave();
       };
-      budgetInputs.push(input);budget.append(setting);
+      budgetInputs.push(input);budgetFields.append(setting);
     }
     updateBudget=()=>{
-      budget.hidden=!codexDraft!.providerId || codexDraft!.contextMode!=='project';
+      budget.hidden=!usesAPIConnection() || codexDraft!.contextMode!=='project';
       for(const input of budgetInputs)input.disabled=budget.hidden || !actions.saveCodex;
     };
-    updateBudget();section.append(budget);
+    project.append(budget);
 
-    const instructions=element('textarea','form-control form-control-sm opt-codex-instructions');instructions.id='opt-codex-instructions';instructions.rows=4;instructions.maxLength=8000;
+    const instructions=element('textarea','form-control form-control-sm opt-codex-instructions');instructions.id='opt-codex-instructions';instructions.rows=2;instructions.maxLength=8000;
     instructions.value=codexDraft.instructions;instructions.placeholder=t('codexInstructionsPlaceholder');
     instructions.oninput=event=>{
       if(!event.isTrusted && (extensionRuntime || codexAccessMode(codexDraft)!=='project')){instructions.value=codexDraft!.instructions;return;}
       codexDraft!.instructions=instructions.value;scheduleCodexSave(true);
     };
     instructions.onblur=()=>{void flushCodexSave();};
-    const instructionRow=row(t('codexInstructions'),t('codexInstructionsDescription'),instructions);instructionRow.classList.add('opt-codex-instructions-row');section.append(instructionRow);
-    const buttons=element('div','opt-actions');
-    buttons.append(
-      actionButton(t('codexCheck'),'codex-check',async()=>{codexOpenError='';await actions.checkCodex?.();update();},true),
-      actionButton(t('codexDefaults'),'codex-defaults',async()=>{
-        codexDefaultsError='';
-        await flushCodexSave();
-        if(codexSaveError)throw new Error(t('codexSaveFailed',{error:codexSaveError}));
-        try {await actions.defaultsCodex?.();}
-        catch(error){codexDefaultsError=error instanceof Error?error.message:String(error);throw error;}
-      }),
-      actionButton(t('codexSyncProjectCache'),'codex-sync-project',async()=>{
-        try {codexSyncStatus=await actions.onSyncProjectCache!();}
-        catch(error){codexSyncStatus=error instanceof Error?error.message:String(error);throw error;}
-        finally {if(available())update();}
-      }),
-    );
-    buttons.querySelector('[data-opt-action=codex-defaults]')!.setAttribute('aria-describedby',defaultsNote.id);
-    section.append(buttons,defaultsNote,setupNote);
+    const instructionRow=row(t('codexInstructions'),t('codexInstructionsDescription'),instructions);
+    instructionRow.classList.add('opt-codex-instructions-row');
+    const checkRow=element('div','opt-actions');checkRow.id='opt-codex-check-row';
+    checkRow.append(actionButton(t('codexCheck'),'codex-check',async()=>{
+      codexOpenError='';await actions.checkCodex?.();update();
+    },true));
+    const helper=element('details');helper.id='opt-codex-helper-guide';helper.hidden=true;
+    helper.append(element('summary','',t('codexHelperGuide')),element('p','opt-note',t('codexHelperSetup')),
+      element('p','opt-note',t('codexHelperMac')),element('p','opt-note',t('codexHelperWindows')));
+    const diagnostics=element('details');diagnostics.id='opt-codex-connection-error';diagnostics.hidden=true;
+    diagnostics.append(element('summary','',t('codexConnectionDetails')),element('pre','opt-codex-error-detail'));
+    modelControls.append(checkRow,diagnostics,helper,setupNote);
+    const syncRow=element('div','opt-actions');syncRow.id='opt-codex-sync-row';
+    syncRow.append(actionButton(t('codexSyncProjectCache'),'codex-sync-project',async()=>{
+      try {codexSyncStatus=await actions.onSyncProjectCache!();}
+      catch(error){codexSyncStatus=error instanceof Error?error.message:String(error);}
+      finally {if(available())update();}
+    }));
+    project.append(syncRow,instructionRow);
     if(actions.inspectProjectCache){
       const cacheDetails=element('div','opt-actions');
       const cacheInfo=element('p','opt-note');cacheInfo.setAttribute('role','status');cacheInfo.style.whiteSpace='pre-wrap';
@@ -1014,9 +1211,53 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       cacheDetails.append(actionButton(t('codexCacheInspect'),'codex-cache-inspect',async()=>{clearConfirm.hidden=true;cacheInfo.textContent=await actions.inspectProjectCache!();}));
       if(actions.clearProjectCache)cacheDetails.append(actionButton(t('codexCacheClear'),'codex-cache-clear',async()=>{clearConfirm.hidden=true;cacheInfo.textContent=await actions.inspectProjectCache!()+'\n\n'+t('codexCacheClearWarning');clearConfirm.hidden=false;}),clearConfirm);
       if(actions.openProjectCache)cacheDetails.append(actionButton(t('codexCacheOpen'),'codex-cache-open',async()=>{clearConfirm.hidden=true;cacheInfo.textContent=await actions.openProjectCache!();}));
-      section.append(cacheDetails,cacheInfo);
+      disclosure('opt-codex-diagnostics','codexDiagnosticsSection').append(cacheDetails,cacheInfo);
     }
-    statusNode=element('div','opt-status');statusNode.id='opt-codex-status';statusNode.setAttribute('role','status');section.append(statusNode);
+    const defaults=element('div','opt-codex-group opt-codex-section');
+    const defaultButtons=element('div','opt-actions');defaultButtons.id='opt-codex-default-row';
+    const applyDefaults=async(restore:boolean)=>{
+      // Do not race a deferred instruction edit, or replace a newer draft while
+      // loading a different source and its preferences.
+      if(restore)section.inert=true;
+      try {
+        await flushCodexSettings();
+        if(restore)await actions.restoreCodexDefaults!();else await actions.defaultsCodex!();
+        codexDefaultsResult=restore?'codexRestored':'codexDefaultsSaved';
+        if(restore && available() && activeSection==='codex' && active && section.isConnected){
+          const state=captureUiState();
+          renderCodexForm();
+          if(state)restoreUiState({...state,textInputs:[]});
+        }
+      }catch(error){
+        codexDefaultsError=error instanceof Error?error.message:String(error);
+      }finally{
+        section.inert=false;
+        if(available())update();
+      }
+    };
+    const setDefault=actionButton(t('codexDefaults'),'codex-defaults',()=>applyDefaults(false));
+    setDefault.setAttribute('aria-describedby',defaultsNote.id+' '+defaultsSummary.id);
+    const restoreDefault=actionButton(t('codexRestoreDefaults'),'codex-restore-defaults',()=>applyDefaults(true));
+    restoreDefault.title=t('codexRestoreDefaultsDescription');
+    restoreDefault.setAttribute('aria-describedby',defaultsNote.id);
+    defaultButtons.append(setDefault,restoreDefault);
+    defaults.append(defaultsNote,defaultsSummary,defaultButtons);
+    section.append(defaults);
+    updateDefaultsSummary=()=>{
+      const draft=codexDraft!;
+      const parts=[providerSelect.selectedOptions[0]?.text, customModelEditing || modelSelect.value==='__custom__' ?
+        draft.apiModel : modelSelect.selectedOptions[0]?.text,effort.selectedOptions[0]?.text,
+        !draft.providerId && access.selectedOptions[0]?.text,scope.selectedOptions[0]?.text];
+      if(!draft.enabled)parts.unshift(t('codexDefaultsDisabled'));
+      if(!budget.hidden)parts.push(t('codexDefaultsBudget',{
+        rounds:draft.apiMaxReadRounds ?? API_BUDGET_LIMITS.apiMaxReadRounds.default,
+        calls:draft.apiMaxToolCalls ?? API_BUDGET_LIMITS.apiMaxToolCalls.default,
+        seconds:draft.apiTimeoutSeconds ?? API_BUDGET_LIMITS.apiTimeoutSeconds.default,
+      }));
+      const value=t('codexDefaultsSummary',{settings:parts.filter(Boolean).join(' · ')});
+      if(defaultsSummary.textContent!==value)defaultsSummary.textContent=value;
+    };
+    statusNode=element('div','opt-status');statusNode.id='opt-codex-status';statusNode.setAttribute('role','status');checkRow.append(statusNode);
     panel.append(section);update();
   }
 
@@ -1039,7 +1280,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     if (!available()) return;
     if(!style.isConnected)document.head.append(style);
     const body=document.querySelector<HTMLElement>('[role="dialog"] .ide-settings-modal-body');
-    if(!body) {if(active){void flushSave();void flushCodexSave();}removeNavListener?.();removeNavListener=undefined;currentDialog=null;panel=null;tabNode=null;childrenNode=null;statusNode=null;detailsNode=null;localStatusNode=null;updateRootControls=undefined;updatePreviewSources=undefined;updateCodexModels=undefined;updateCodexCopyPreferences=undefined;active=false;savedNative=[];return;}
+    if(!body) {if(active){void flushSave();void flushCodexSave();}removeNavListener?.();removeNavListener=undefined;currentDialog=null;panel=null;tabNode=null;childrenNode=null;statusNode=null;detailsNode=null;localStatusNode=null;updateRootControls=undefined;updatePreviewSources=undefined;updateDiscoveryHint=undefined;updateCodexModels=undefined;updateCodexCopyPreferences=undefined;active=false;savedNative=[];return;}
     if(body.querySelector('#'+TAB)) return;
     const nav=body.querySelector<HTMLElement>('.ide-settings-tab-nav[role="tablist"]');
     const content=body.querySelector<HTMLElement>('.ide-settings-tab-content');
@@ -1120,9 +1361,30 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
       const askForTitle = panel?.querySelector<HTMLInputElement>('#opt-codex-ask-for-title');
       if (askForTitle && !askForTitle.disabled) askForTitle.checked = model.codexAskForTitle === true;
       updateCodexCopyPreferences?.();
+      updateDefaultsSummary?.();
       const error=model.codexModelsError || codexOpenError;
       const loading=!!model.codexModelsLoading || codexOpenLoading;
-      const status=codexSyncStatus ? translateRuntimeText(codexSyncStatus,locale) : codexSaveError ? t('codexSaveFailed',{error:translateRuntimeText(codexSaveError,locale)}) : codexDefaultsError ? translateRuntimeText(codexDefaultsError,locale) : error ? translateRuntimeText(error,locale) : loading ? t('codexModelsLoading') : model.codexStatus ? translateRuntimeText(model.codexStatus,locale) : t('codexUnchecked');
+      const detail=panel?.querySelector<HTMLDetailsElement>('#opt-codex-connection-error');
+      const technical=!!error && technicalFailure(error);
+      if(detail){
+        const raw=detail.querySelector('pre')!;
+        const value=technical?error:'';
+        if(raw.textContent!==value){raw.textContent=value;detail.open=false;}
+        detail.hidden=!technical;
+      }
+      const guide=panel?.querySelector<HTMLElement>('#opt-codex-helper-guide');
+      if(guide)guide.hidden=!/Codex(?:\/API)? helper (?:is not installed|not detected)|native messaging host.*not found|(?:未检测到本机 Codex\/API 连接程序|本机 Codex 连接程序未安装)/i.test(error || model.codexStatus || '');
+      const target=codexSyncStatus || pendingActions.has('codex-sync-project') ? 'sync' :
+        codexDefaultsError || codexDefaultsResult || pendingActions.has('codex-defaults') || pendingActions.has('codex-restore-defaults') ? 'default' : 'check';
+      const statusParent=panel?.querySelector('#opt-codex-'+target+'-row');
+      if(statusNode && statusParent && statusNode.parentElement!==statusParent)statusParent.append(statusNode);
+      const status=codexSyncStatus ? translateRuntimeText(codexSyncStatus,locale)
+        : codexSaveError ? t('codexSaveFailed',{error:translateRuntimeText(codexSaveError,locale)})
+        : codexDefaultsError ? translateRuntimeText(codexDefaultsError,locale)
+        : codexDefaultsResult ? t(codexDefaultsResult)
+        : target!=='check' ? ''
+        : error ? technical?t('codexConnectionError'):settingsError(error) : loading ? t('codexModelsLoading')
+        : model.codexStatus ? translateRuntimeText(model.codexStatus,locale) : t('codexUnchecked');
       const retry=panel?.querySelector<HTMLButtonElement>('[data-opt-action=codex-check]');
       if(retry){retry.textContent=t(error?'codexRetry':'codexCheck');retry.disabled ||= loading;}
       if(statusNode && statusNode.textContent!==status)statusNode.textContent=status;
@@ -1131,6 +1393,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     if(!statusNode||!detailsNode)return;
     const model=getModel();
     updateRootControls?.();
+    updateDiscoveryHint?.();
     updatePreviewSources?.();
     updateActionButtons();
     if(localStatusNode) {
@@ -1160,7 +1423,7 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     stopObservingLocale();observer?.disconnect();removeNavListener?.();
     closePanel();tabNode?.remove();childrenNode?.remove();panel?.remove();style.remove();
     tabNode=null;childrenNode=null;panel=null;statusNode=null;detailsNode=null;localStatusNode=null;
-    updateRootControls=undefined;updatePreviewSources=undefined;updateCodexModels=undefined;updateCodexCopyPreferences=undefined;currentDialog=null;
+    updateRootControls=undefined;updatePreviewSources=undefined;updateDiscoveryHint=undefined;updateCodexModels=undefined;updateCodexCopyPreferences=undefined;currentDialog=null;
   }
   context.signal.addEventListener('abort',destroy,{once:true});
   if(available()) {
@@ -1168,5 +1431,20 @@ export function mountNativeSettings(getModel: () => PanelModel, actions: PanelAc
     stopObservingLocale=observeLocale(()=>{if(!available())return;locale=getLocale();updateNavigation();if(active)renderForm(true);});
     mount();
   } else destroy();
-  return { update, refreshForm:()=>{if(available()&&active)renderForm();}, flushCodexSettings, destroy };
+  // Keep the editor and its selection intact when a sibling page changes the
+  // assistant. In particular, do not re-render a LaTeX Tools form being edited.
+  function reconcileCodex(before:CodexSettings, saved:CodexSettings) {
+    if(!available())return;
+    for(const draft of [codexDraft,pendingCodexSave]){
+      if(!draft || draft.providerId!==before.providerId)continue;
+      for(const key of new Set([...Object.keys(before),...Object.keys(saved)])){
+        const read=(settings:CodexSettings)=>JSON.stringify(Reflect.get(settings,key));
+        if(read(before)===read(saved) || read(draft)!==read(before))continue;
+        if(Object.prototype.hasOwnProperty.call(saved,key))Reflect.set(draft,key,Reflect.get(saved,key));
+        else Reflect.deleteProperty(draft,key);
+      }
+    }
+    if(active && activeSection==='codex')renderForm(true);
+  }
+  return { update, reconcileCodex, refreshForm:()=>{if(available()&&active)renderForm();}, hasPendingCodex:()=>!!(codexSaveTask || pendingCodexSave || codexSaveError), flushCodexSettings, destroy };
 }

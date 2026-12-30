@@ -1,3 +1,4 @@
+import { projectSettings } from './provider-preferences';
 import { DEFAULT_CODEX_SETTINGS, codexAccessMode, record, validateCodexSettings, type CodexAccessMode, type CodexSettings, type CodexMessage } from './types';
 import { retryRuntimeRead } from '../runtime-connection';
 import { getLocale } from '../i18n';
@@ -31,7 +32,12 @@ export async function saveCodexDefaults(accountId: string | undefined, preferenc
   // Document-specific instructions, credentials and conversation identifiers
   // must not be copied to another project by Set as default.
   const { instructions: _instructions, ...settings } = validateCodexSettings(preferences.settings);
-  const defaults: CodexDefaults = {
+  const defaults = validatedDefaults(settings, preferences);
+  await chrome.storage.local.set({ [codexDefaultsKey(accountId)]: defaults });
+}
+
+function validatedDefaults(settings: CodexDefaults["settings"], preferences: Record<string, unknown> | CodexDefaults): CodexDefaults {
+  return {
     settings,
     panelPosition: preferences.panelPosition === 'right' ? 'right' : 'left',
     busyMessageBehavior: preferences.busyMessageBehavior === 'steer' ? 'steer' : 'queue',
@@ -39,7 +45,13 @@ export async function saveCodexDefaults(accountId: string | undefined, preferenc
     clickToCopy: preferences.clickToCopy === true,
     copyToast: preferences.copyToast === true,
   };
-  await chrome.storage.local.set({ [codexDefaultsKey(accountId)]: defaults });
+}
+
+export async function readCodexDefaults(accountId?:string):Promise<CodexDefaults> {
+  const key = accountId && codexDefaultsKey(accountId);
+  const raw = key && record((await chrome.storage.local.get(key))[key]) || {};
+  const { instructions: _instructions, ...settings } = validateCodexSettings(raw.settings);
+  return validatedDefaults(settings, raw);
 }
 
 export async function loadCodexPanelPosition(projectId: string, accountId?: string): Promise<CodexPanelPosition> {
@@ -80,7 +92,7 @@ export async function saveCodexCopyToast(projectId: string, accountId: string | 
 export async function loadCodexSettings(projectId: string, accountId?: string): Promise<CodexSettings> {
   const key = codexStorageKey(projectId, accountId) + ':settings';
   const data = await chrome.storage.local.get(key);
-  if (data[key] !== undefined && data[key] !== null) return validateCodexSettings(data[key]);
+  if (data[key] !== undefined && data[key] !== null) return projectSettings(data[key]);
   if (!accountId) return { ...DEFAULT_CODEX_SETTINGS };
   const defaultsKey = codexDefaultsKey(accountId);
   const defaults = await chrome.storage.local.get(defaultsKey);
@@ -88,18 +100,64 @@ export async function loadCodexSettings(projectId: string, accountId?: string): 
   // Also enforce the project-only boundary when reading modified/legacy data.
   return { ...settings, instructions: '' };
 }
-export async function saveCodexSettings(projectId: string, accountId: string | undefined, settings: CodexSettings, expectedAccessMode?: CodexAccessMode): Promise<void> {
-  const next = validateCodexSettings(settings);
-  // A stale tab editing unrelated preferences must not silently restore a more
-  // permissive mode after the user has reduced access elsewhere.
-  if (expectedAccessMode !== undefined) {
-    const saved = codexAccessMode(await loadCodexSettings(projectId, accountId));
-    if (saved !== expectedAccessMode && saved !== codexAccessMode(next)) {
-      throw new Error(getLocale() === 'zh' ? '另一个页面更改了访问模式。请核对该设置，保留草稿后再刷新页面。'
-        : 'Another tab changed the access mode. Review that setting and keep a copy of your draft before refreshing.');
+// A delayed autosave may change one field while a sibling changed another.
+// Never combine one model with a different model's effort or preferences.
+function mergeProjectEdits(base: CodexSettings, saved: CodexSettings, draft: CodexSettings) {
+  const original = projectSettings(base), next = projectSettings(draft);
+  const groups: Array<Array<keyof typeof next>> = [
+    ['enabled'], ['contextMode','cacheMode'], ['instructions'],
+    ['model','effort','apiModel','apiEffort','providerPreferences'],
+    ['apiMaxReadRounds','apiMaxToolCalls','apiTimeoutSeconds'],
+  ];
+  for (const keys of groups) {
+    const values = (s: CodexSettings) => JSON.stringify(keys.map(key=>Reflect.get(s,key)));
+    if (values(saved)===values(original) || values(saved)===values(next)) continue;
+    if (values(next)!==values(original)) throw new Error(getLocale()==='zh'
+      ? '另一页面刚刚更改了同一设置，请核对后重试。'
+      : 'Another page edited the same setting. Review it before trying again.');
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(saved,key)) Reflect.set(next,key,Reflect.get(saved,key));
+      else Reflect.deleteProperty(next,key);
     }
   }
-  await chrome.storage.local.set({ [codexStorageKey(projectId, accountId) + ':settings']: next });
+  return projectSettings(next);
+}
+export async function saveCodexSettings(projectId: string, accountId: string | undefined, settings: CodexSettings,
+  expectedAccessMode?: CodexAccessMode, expectedProviderId?: string | null, restore?:CodexDefaults, base?: CodexSettings): Promise<CodexSettings> {
+  let next = projectSettings(settings);
+  const write = async () => {
+    if (expectedAccessMode !== undefined || expectedProviderId !== undefined) {
+      const saved = await loadCodexSettings(projectId, accountId);
+      // null explicitly means Codex. Both the CLI and all API connections
+      // use project-only access, so checking access alone cannot identify them.
+      if (expectedProviderId !== undefined && (saved.providerId ?? null) !== expectedProviderId && saved.providerId !== next.providerId) {
+        throw new Error(getLocale() === 'zh' ? '另一个页面更改了模型来源。请保留草稿，刷新本页后再修改设置。'
+          : 'Another tab changed the model source. Keep a copy of your draft and refresh this page before editing settings.');
+      }
+      if (expectedAccessMode !== undefined && codexAccessMode(saved) !== expectedAccessMode && codexAccessMode(saved) !== codexAccessMode(next)) {
+        throw new Error(getLocale() === 'zh' ? '另一个页面更改了访问模式。请核对该设置，保留草稿后再刷新页面。'
+          : 'Another tab changed the access mode. Review that setting and keep a copy of your draft before refreshing.');
+      }
+      if (base && !restore && base.providerId===saved.providerId && saved.providerId===next.providerId)
+        next=mergeProjectEdits(base,saved,next);
+    }
+    const key = codexStorageKey(projectId, accountId);
+    // Restore all project preferences in the same locked write. Preserve the
+    // current project's instructions and leave conversations and files alone.
+    await chrome.storage.local.set({ [key + ':settings']: next, ...(restore && {
+      [key + ':position']: restore.panelPosition,
+      [key + ':busy-message-behavior']: restore.busyMessageBehavior,
+      [key + ':ask-for-title']: restore.askForTitle,
+      [key + ':click-to-copy']: restore.clickToCopy,
+      [key + ':copy-toast']: restore.copyToast,
+    }) });
+  };
+  // chrome.storage has no compare-and-set. Hold one lock across the read
+  // and write so two open project pages cannot both pass a stale check.
+  const locks = globalThis.navigator?.locks;
+  if (locks) await locks.request('opt:codex-settings:' + projectId, write);
+  else await write();
+  return next;
 }
 // Bounded display history stays in this browser profile (never Chrome sync).
 // Codex owns the full conversation. Account identity is required for persistence.

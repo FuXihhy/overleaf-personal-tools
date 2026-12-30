@@ -74,7 +74,17 @@ preserving separately stored history, API connections and source caches.
 when an owned reader marker would otherwise be orphaned. Conflicting or unmarked
 installations are not overwritten or removed.
 
+## Antigravity
+
+Install Google's [Antigravity CLI](https://antigravity.google/docs/cli/installation/) and sign in with `agy login`. Use the same native helper as Codex, or install with `--api-only` if Codex is absent. The helper looks for the official per-user installation and then absolute PATH directories. No CLI binary or account data is bundled. Tested on macOS with agy 1.6.4.
+
+**Model source → Antigravity** uses `agy login --status` and `agy models`. The browser groups the advertised model IDs by family, restoring a saved variant to the corresponding model and reasoning level. Fixed-budget models and Follow Antigravity disable the second selector. The helper passes an explicit selection through `--model` and checks the reported ID before releasing the prompt. Follow Antigravity leaves the choice to the CLI. Each reply starts a fresh [headless session](https://antigravity.google/docs/cli/headless/) in a temporary directory with session-scoped deny rules for files, commands, URLs and MCP. No previous CLI conversation is resumed. Prompt input goes through stdin. Only answer deltas and the final response are displayed.
+
+The request includes preferences, recent completed turns, quotations and either nearby context or the entire text snapshot. The helper rejects oversized current material and drops older turns as needed to fit about 1.4 MB of serialized input. The extension keeps its own project history separately from Codex and API profiles. The CLI and service may keep their own records. Queueing is supported. Codex steering and API lookup budgets do not apply.
+
 ## Optional API connections
+
+The independent **Reasoning effort** setting is scoped to the API model. Default leaves `reasoning_effort` out of the request. Explicit levels apply to every tool round and the final answer. DeepSeek uses the [distinct supported levels](https://api-docs.deepseek.com/api/create-chat-completion/) `none`, `low`, `high` and `max`. If the catalogue reports levels, the selector offers those levels. When only model variants are available, the full model ID encodes the choice. Other unannotated models offer opt-in compatibility choices without a guarantee that the service supports them. A rejected effort is never retried automatically.
 
 In Overleaf, open **Settings → Extension → Codex Assistant → Manage API
 connections**. The extension-owned `api-settings.html` page can add multiple
@@ -303,8 +313,14 @@ under the account/project queue key; each item remains fenced to its provider
 and conversation. Unknown accounts keep the queue only in page memory. This is
 separate from native history and retains bounded quotation/context data and source snapshot references. Legacy entries may contain bounded file text. Later document edits do not rewrite an already queued item. A queue
 must be processed or cleared before changing model source, starting a new chat
-or switching history. Editing an unsent item restores its question and quotes
-only when the composer is empty; its next explicit submission recaptures context.
+or changing the active conversation. An inline queue edit preserves the slot,
+attachments, snapshot and captured settings. Remove and submit a new question
+to capture new context.
+
+Local history search reads the current account, project and provider's saved
+messages in pages. Titles and notes are matched in the browser. A separate
+native port handles read-only previews without selecting a different thread.
+Drafts are scoped to the open page, conversation and provider.
 
 Reload restores the queue paused. Explicit Resume queue can continue unsent
 entries; previously sending/failed entries require review and cannot resume
@@ -517,6 +533,9 @@ running service, and its tool catalog must not be described as identical to the
 isolated server's. Model, collaboration and permission settings can persist on
 this shared conversation, so a later Desktop turn may inherit its settings.
 Changing a project's access mode does not rewrite global Codex settings.
+Reselecting Codex restores the project's previous Codex access mode. Inactive
+provider choices stay in project storage and are stripped from native requests,
+queue entries and saved account defaults.
 
 ## Model discovery and defaults
 

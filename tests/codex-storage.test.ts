@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { saveCodexMessages, loadCodexClickToCopy, saveCodexClickToCopy, loadCodexCopyToast, saveCodexCopyToast, loadCodexAskForTitle, saveCodexAskForTitle, loadCodexBusyMessageBehavior, saveCodexBusyMessageBehavior, codexStorageKey, loadCodexSettings, saveCodexSettings, loadCodexPanelPosition, saveCodexPanelPosition, saveCodexDefaults, type CodexDefaults } from '../src/codex/storage';
-import { DEFAULT_CODEX_SETTINGS, type CodexMessage, type CodexSelection } from '../src/codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_CODEX_SETTINGS, type CodexMessage, type CodexSelection } from '../src/codex/types';
 
 const projectId = '0123456789abcdef01234567', accountId = '123456789abcdef012345678';
 const selection: CodexSelection = { path: 'notes.tex', text: 'x=0', from: 12, to: 15, startLine: 2, endLine: 2, before: 'Assume ', after: '.' };
@@ -8,6 +8,14 @@ const pair = (label: string, text: string): CodexMessage[] => [{ role: 'user', t
 const cost = (messages: CodexMessage[]) => messages.reduce((total, message) => total + message.text.length + (message.activity?.length ?? 0) + (message.selection ? JSON.stringify(message.selection).length : 0) + (message.answerQuote ? JSON.stringify(message.answerQuote).length : 0), 0);
 
 describe('browser-only interaction preferences', () => {
+  it('merges delayed instructions without reverting a second tab’s model or project scope',async()=>{
+    const base={...DEFAULT_CODEX_SETTINGS,contextMode:'selection' as const};
+    const saved={...DEFAULT_CODEX_SETTINGS,model:'changed',effort:'high' as const};
+    await saveCodexSettings(projectId,accountId,saved);
+    await saveCodexSettings(projectId,accountId,{...base,instructions:'notation'},'project',null,undefined,base);
+    expect(await loadCodexSettings(projectId,accountId)).toEqual({...saved,instructions:'notation'});
+    await expect(saveCodexSettings(projectId,accountId,{...base,model:'third'},'project',null,undefined,base)).rejects.toThrow('same setting');
+  });
   let stored: Record<string, unknown>;
   beforeEach(() => {
     stored={};vi.stubGlobal('chrome',{storage:{local:{get:vi.fn(async(key:string)=>({[key]:stored[key]})),set:vi.fn(async(values:Record<string,unknown>)=>{Object.assign(stored,values);})}}});
@@ -115,6 +123,47 @@ describe('account-scoped assistant defaults', () => {
     expect(await loadCodexSettings(projectId,accountId)).toEqual(DEFAULT_CODEX_SETTINGS);
     await saveCodexSettings(projectId,accountId,{...DEFAULT_CODEX_SETTINGS,effort:'high'},'full');
     expect(await loadCodexSettings(projectId,accountId)).toEqual({...DEFAULT_CODEX_SETTINGS,effort:'high'});
+  });
+
+  it.each([
+    [null, ANTIGRAVITY_PROVIDER_ID],
+    [ANTIGRAVITY_PROVIDER_ID, null],
+    [providerId, ANTIGRAVITY_PROVIDER_ID],
+    [ANTIGRAVITY_PROVIDER_ID, providerId],
+  ] as const)('blocks a stale autosave from %s after another tab selected %s', async (original, selected) => {
+    const previous = {...DEFAULT_CODEX_SETTINGS, ...(original ? {providerId:original} : {})};
+    const current = {...DEFAULT_CODEX_SETTINGS, ...(selected ? {providerId:selected} : {})};
+    await saveCodexSettings(projectId,accountId,previous);
+    await saveCodexSettings(projectId,accountId,current,'project',original);
+    await expect(saveCodexSettings(projectId,accountId,{...previous,instructions:'Stale'},'project',original))
+      .rejects.toThrow('Another tab changed the model source');
+    expect(await loadCodexSettings(projectId,accountId)).toEqual(current);
+    await saveCodexSettings(projectId,accountId,previous,'project',selected);
+    expect(await loadCodexSettings(projectId,accountId)).toEqual(previous);
+  });
+
+  it('serializes concurrent settings writes for the same project before checking the source',async()=>{
+    let previous = Promise.resolve();
+    const request = vi.fn((_name:string, run:()=>Promise<void>) => {
+      const result = previous.then(run);
+      previous = result.catch(()=>{});
+      return result;
+    });
+    vi.stubGlobal('navigator',{locks:{request}});
+    const selected = {...DEFAULT_CODEX_SETTINGS,providerId:ANTIGRAVITY_PROVIDER_ID};
+    const switching=saveCodexSettings(projectId,accountId,selected,'project',null);
+    const stale=saveCodexSettings(projectId,accountId,{...DEFAULT_CODEX_SETTINGS,effort:'high'},'project',null);
+    await Promise.all([switching,expect(stale).rejects.toThrow('Another tab changed the model source')]);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][0]).toBe(request.mock.calls[1][0]);
+    expect(await loadCodexSettings(projectId,accountId)).toEqual(selected);
+  });
+
+  it('checks inherited sources when a different tab changes the account defaults',async()=>{
+    await saveCodexDefaults(accountId,{...defaults,settings:{...DEFAULT_CODEX_SETTINGS,providerId:ANTIGRAVITY_PROVIDER_ID}});
+    await expect(saveCodexSettings(projectId,accountId,DEFAULT_CODEX_SETTINGS,'project',null))
+      .rejects.toThrow('Another tab changed the model source');
+    expect(stored[codexStorageKey(projectId,accountId)+':settings']).toBeUndefined();
   });
 
   it('preserves explicit project values including false, left, queue and Follow Codex', async () => {

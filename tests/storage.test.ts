@@ -27,6 +27,9 @@ describe('settings validation and persistence', () => {
       { id: 'file:bad\\path.sty', enabled: true },
     ] };
     expect(validateSettings(raw).previewSources).toEqual([{ id: 'file:config/macros.sty', enabled: false }, { id: 'package:physics', enabled: true }]);
+    for(const previewOrder of ['document','manual'])expect(validateSettings({...raw,previewOrder}).previewOrder).toBe(previewOrder);
+    expect(validateSettings({...raw,previewOrder:'invalid'}).previewOrder).toBeUndefined();
+    expect(validateSettings({previewOrder:'manual'}).previewOrder).toBeUndefined();
   });
   it('validates the two independent engine/backend choices and compiler allowlist', () => {
     expect(validateSettings({ previewEngine: 'tex', texBackend: 'local', texCompiler: 'xelatex' })).toMatchObject({ previewEngine: 'tex', texBackend: 'local', texCompiler: 'xelatex' });
@@ -77,6 +80,24 @@ describe('settings validation and persistence', () => {
   it('ignores preview source paths found in legacy global defaults', async () => {
     vi.stubGlobal('chrome', { storage: { local: { get: vi.fn(async () => ({ defaults: { previewSources: [{ id: 'file:other-project.sty', enabled: false }] } })) } } });
     expect((await loadSettings('new-project')).previewSources).toBeUndefined();
+  });
+
+  it('keeps custom definition paths project-local, even with legacy default files', async () => {
+    const other = { ...DEFAULT_SETTINGS, extraFilesMode: 'manual' as const, extraFiles: ['private/notes.sty'], autoFileName:'notes.sty', rootFile:'private/main.tex', preview:false };
+    const set = vi.fn(async (_value: unknown) => {});
+    vi.stubGlobal('chrome', { storage: { local: { get:async()=>({defaults:other,'project:old':other}),set } } });
+    expect(await loadSettings('old')).toMatchObject(other);
+    const inherited = await loadSettings('new');
+    expect(inherited).toMatchObject({extraFilesMode:'auto',extraFiles:[],autoFileName:'macros.sty',preview:false});
+    expect(inherited.rootFile).toBeUndefined();
+    await saveDefaults(other);
+    expect(set.mock.calls[0][0]).toMatchObject({defaults:{extraFilesMode:'auto',preview:false}});
+    expect(JSON.stringify(set.mock.calls[0])).not.toContain('notes.sty');
+    await saveDefaults({...other,extraFilesMode:'none'});
+    expect(set.mock.calls[1][0]).toMatchObject({defaults:{extraFilesMode:'none'}});
+    await saveDefaults({...other,extraFilesMode:'auto'});
+    expect(set.mock.calls[2][0]).toMatchObject({defaults:{extraFilesMode:'auto',autoFileName:'notes.sty'}});
+    expect(JSON.stringify(set.mock.calls[2])).not.toContain('private/');
   });
 
   it('persists resetting preview sources without retaining stale preferences or changing discovery choices',async()=>{

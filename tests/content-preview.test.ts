@@ -186,13 +186,42 @@ describe('content preview lifecycle through bridge events',()=>{
     ['physics',String.raw`\pdv{f}{x}`],
     ['physics',String.raw`\qty(\frac{a}{b})`],
     ['cancel',String.raw`\cancel{x}`],
+    ['extarrows',String.raw`\mathcal R_N(z)\xlongequal{def}~:\prod_{i=1}^N(D+J_i(z))`],
+    ['extpfeil',String.raw`a\xlongequal[y]{x}b`],
   ])('renders a Visual formula using only %s package commands: %s',async(packageName,tex)=>{
     const index=packageIndex(packageName);mocks.buildIndex.mockResolvedValueOnce(index);await mocks.actions!.refresh();
     const {widget,native}=visualFormula(tex);await advance(16);
     expect(mocks.renderFormula).toHaveBeenCalledOnce();
-    expect(mocks.renderFormula).toHaveBeenCalledWith(tex,expect.objectContaining({macros:[],packages:index.packages}),false);
+    expect(mocks.renderFormula).toHaveBeenCalledWith(tex,expect.objectContaining({macros:[],packages:index.packages}),false,{tolerant:true});
     expect(widget.dataset.optVisualRendered).toBe('true');expect(widget.querySelector('.opt-visual-math-body svg')).not.toBeNull();
     expect(widget.contains(native)).toBe(true);
+  });
+
+  it('preserves a native Visual widget when tolerance would leave only placeholders',async()=>{
+    mocks.buildIndex.mockResolvedValueOnce(packageIndex('physics'));await mocks.actions!.refresh();
+    mocks.renderFormula.mockResolvedValueOnce({
+      svg:'<svg xmlns="http://www.w3.org/2000/svg"><g data-opt-missing="0"/></svg>',
+      diagnostics:['unknown'],unresolvedCommands:['Tr'],
+    });
+    const {widget,native}=visualFormula('\\Tr');await advance(16);
+    expect(mocks.renderFormula).toHaveBeenCalledOnce();
+    expect(widget.dataset.optVisualRendered).toBeUndefined();
+    expect(widget.firstElementChild).toBe(native);
+  });
+
+  it('refreshes Visual definitions immediately when only the priority mode changes',async()=>{
+    const index=packageIndex('physics','cancel');
+    const previewSources=index.previewSources!.map(({id})=>({id,enabled:true}));
+    mocks.buildIndex.mockResolvedValueOnce(index);await mocks.actions!.refresh();
+    await mocks.actions!.save({...mocks.model!().settings,previewSources,previewOrder:'document'});
+    const {widget}=visualFormula('\\Tr');await advance(16);
+    expect(widget.dataset.optVisualRendered).toBe('true');
+    expect(mocks.renderFormula.mock.lastCall?.[1].previewSourceOrder).toBeUndefined();
+    await mocks.actions!.save({...mocks.model!().settings,previewOrder:'manual'});await advance(16);
+    expect(mocks.renderFormula.mock.lastCall?.[1].previewSourceOrder).toEqual(['package:physics','package:cancel']);
+    await mocks.actions!.save({...mocks.model!().settings,previewOrder:'document'});await advance(16);
+    expect(mocks.renderFormula.mock.lastCall?.[1].previewSourceOrder).toBeUndefined();
+    expect(mocks.renderFormula).toHaveBeenCalledTimes(3);
   });
 
   it('stops Visual package rendering when its source is disabled while retaining completions',async()=>{

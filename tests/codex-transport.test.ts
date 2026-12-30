@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { allowedNativeSender } from '../src/background';
 import { registerCodexHistory, registerCodexTransport } from '../src/codex/background';
 import { CodexClient } from '../src/codex/client';
-import { CODEX_NATIVE_HOST, CODEX_PORT, DEFAULT_CODEX_SETTINGS } from '../src/codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, CODEX_NATIVE_HOST, CODEX_PORT, DEFAULT_CODEX_SETTINGS } from '../src/codex/types';
 
 const EXTENSION = 'pffppbkokpnfafpechmlambifflkmbbn';
 const PROJECT = '0123456789abcdef01234567';
@@ -50,6 +50,45 @@ describe('Codex native broker', () => {
     ...request(),accountId:ACCOUNT,settings:{...DEFAULT_CODEX_SETTINGS,accessMode},
   });
   const flushBroker = async () => { for (let n=0;n<8;n++)await Promise.resolve(); };
+  it.each([
+    [undefined,ANTIGRAVITY_PROVIDER_ID],
+    [ANTIGRAVITY_PROVIDER_ID,undefined],
+    ['22222222-2222-2222-2222-222222222222',ANTIGRAVITY_PROVIDER_ID],
+    [ANTIGRAVITY_PROVIDER_ID,'22222222-2222-2222-2222-222222222222'],
+  ])('checks the current source before status and ask when another page switches from %s to %s',async (original,selected)=>{
+    const h=broker(),port=h.open();
+    const route=(id?:string)=>id?{providerId:id}:{};
+    const settings=(id?:string)=>({...DEFAULT_CODEX_SETTINGS,...route(id)});
+    const read=vi.fn(async()=>({[settingsKey]:settings(selected)}));
+    vi.stubGlobal('chrome',{storage:{local:{get:read}}});
+    const ask={...request(),accountId:ACCOUNT,...route(original),settings:settings(original)};
+    const status={...request('check','status'),accountId:ACCOUNT,...route(original)};
+    for(const message of [status,ask]){
+      port.receive(message);await flushBroker();
+      expect(port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({id:message.id,type:'error',notAccepted:true,errorCode:'provider_unverified'}));
+    }
+    expect(h.native).toHaveLength(0);
+    read.mockResolvedValue({[settingsKey]:settings(original)});
+    port.receive(status);await flushBroker();
+    expect(h.native[0].postMessage).toHaveBeenLastCalledWith(status);
+    h.native[0].receive({id:status.id,type:'status',available:true});
+    port.receive(ask);await flushBroker();
+    expect(h.native[0].postMessage).toHaveBeenLastCalledWith(ask);
+    expect(h.native[0].postMessage).toHaveBeenCalledTimes(2);
+    h.stop();
+  });
+  it('does not fall back to Codex or an earlier provider when the saved source cannot be verified',async()=>{
+    const h=broker(),port=h.open();
+    const settings={...DEFAULT_CODEX_SETTINGS,providerId:ANTIGRAVITY_PROVIDER_ID};
+    const read=vi.fn().mockRejectedValueOnce(new Error('Storage offline')).mockResolvedValueOnce({[settingsKey]:{...settings,enabled:false}});
+    vi.stubGlobal('chrome',{storage:{local:{get:read}}});
+    const ask={...request(),accountId:ACCOUNT,providerId:ANTIGRAVITY_PROVIDER_ID,settings};
+    port.receive(ask);await flushBroker();port.receive(ask);await flushBroker();
+    expect(port.postMessage).toHaveBeenCalledTimes(2);
+    expect(port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({notAccepted:true,errorCode:'provider_unverified'}));
+    expect(h.native).toHaveLength(0);
+    h.stop();
+  });
   it.each(['research','full'] as const)('verifies %s access independently from the project page for asks and steering',async accessMode=>{
     const h=broker(),port=h.open(),ask=elevated(accessMode);
     const read=vi.fn(async()=>({[settingsKey]:ask.settings}));
@@ -376,6 +415,8 @@ describe('durable cross-window prompt queue',()=>{
     registerCodexHistory(runtime as unknown as typeof chrome.runtime,storage as unknown as chrome.storage.StorageArea,allowedNativeSender);
     const dispatch=(data:Record<string,unknown>)=>new Promise<any>(resolve=>listener({type:'opt:codex-queue',projectId:PROJECT,accountId:ACCOUNT,...data},sender(),resolve));
     const item={id:'pending-1',state:'queued',prompt:{question:'Follow up',settings:{enabled:true,model:'',effort:'',instructions:'',contextMode:'project'},files:[{path:'main.tex',content:'Captured source'}],note:'',conversationId:'11111111-2222-3333-4444-555555555555'}};
+    expect(await dispatch({action:'write',expectedRevision:'',items:[]})).toEqual({ok:true,revision:''});
+    expect(storage.set).not.toHaveBeenCalled();
     const saved=await dispatch({action:'write',expectedRevision:'',items:[item]});expect(saved.ok).toBe(true);
     const snapshotA=await dispatch({action:'read'}),snapshotB=await dispatch({action:'read'});expect(snapshotA.revision).toBe(snapshotB.revision);
     const results=await Promise.all([dispatch({action:'write',expectedRevision:snapshotA.revision,items:[{...item,state:'sending'}]}),dispatch({action:'write',expectedRevision:snapshotB.revision,items:[{...item,state:'sending'}]})]);

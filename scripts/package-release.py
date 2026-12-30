@@ -62,6 +62,7 @@ def main():
     names = {name.split('/', 1)[1] for _, name in source_entries}
     required = {'src/content.ts', 'src/preview/render.ts', 'src/codex/panel.ts',
                 'native/host.py', 'native/codex_host.py', 'native/install.py',
+                'native/api_provider.py', 'native/antigravity_cli.py',
                 'native/install_codex.py', 'native/platform_utils.py', 'native/cache_lifecycle.py',
                 'pnpm-lock.yaml', 'vitest.config.ts', '.gitattributes', 'README.md', 'README.en.md', 'docs/installation.md',
                 'docs/windows.md', 'acceptance/README.md', 'acceptance/project/main.tex',

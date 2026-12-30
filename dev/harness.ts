@@ -4,7 +4,7 @@ import { autocompletion, acceptCompletion } from '@codemirror/autocomplete';
 import { defaultKeymap, history, historyKeymap, undoDepth, redoDepth } from '@codemirror/commands';
 import { sources } from './fixtures.mjs';
 import { createVisualPreviewFixture } from './visual-preview';
-import { validCodexRequest, type CodexRequest, type CodexSourceManifestEntry } from '../src/codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, validCodexRequest, type CodexRequest, type CodexSourceManifestEntry } from '../src/codex/types';
 
 // Opt-in competing native output and typing checks with a real CodeMirror view.
 const fixtureParams = new URLSearchParams(location.search);
@@ -252,7 +252,7 @@ function syntheticCodexPort(options: { name: string }) {
       if((request.op==='ask'||request.op==='steer') && request.snapshotId){const snapshot=syntheticSourceSnapshots.get(request.snapshotId);if(!snapshot || snapshot.projectId!==request.projectId || snapshot.accountId!==request.accountId){queueMicrotask(()=>emit({id:request.id,type:'error',notAccepted:true,message:'Synthetic complete project snapshot is unavailable.'}));return;}sourceSyncStatus.dataset.usedSnapshot=request.snapshotId;}
       if(request.op==='provider-list'){queueMicrotask(()=>emit({id:request.id,type:'profiles',profiles:syntheticAPIProfiles}));return;}
       if(request.op==='history-list'){
-        queueMicrotask(()=>emit({id:request.id,type:'history',activeConversationId:syntheticActiveId,conversations:[...syntheticConversations.values()].map(c=>({id:c.id,title:c.title,updatedAt:c.updatedAt,current:c.id===syntheticActiveId}))}));return;
+        queueMicrotask(()=>emit({id:request.id,type:'history',activeConversationId:syntheticActiveId,conversations:[...syntheticConversations.values()].map(c=>({id:c.id,title:c.title,updatedAt:c.updatedAt,current:c.id===syntheticActiveId,matchSnippet:request.historyQuery?[...c.messages].reverse().find(m=>m.text.toLowerCase().includes(request.historyQuery!.toLowerCase()))?.text.slice(0,200):undefined}))}));return;
       }
       if(request.op==='history-read'||request.op==='history-select'){
         const id=request.conversationId??syntheticActiveId;
@@ -267,6 +267,13 @@ function syntheticCodexPort(options: { name: string }) {
         queueMicrotask(()=>emit(page));return;
       }
       if(request.op==='status'){
+        if(request.providerId===ANTIGRAVITY_PROVIDER_ID){
+          queueMicrotask(()=>emit({id:request.id,type:'status',available:true,authenticated:true,message:'Simulated Antigravity CLI',models:[
+            ...['Low','Medium','High','XHigh'].map(level=>({id:'sample-a-'+level.toLowerCase(),displayName:'Sample A ('+level+')',efforts:[]})),
+            ...['Low','High'].map(level=>({id:'sample-b-'+level.toLowerCase(),displayName:'Sample B ('+level+')',efforts:[]})),
+            {id:'sample-orchestrator',displayName:'Orchestrator (Sample)',efforts:[]},
+          ]}));return;
+        }
         const attempt=++codexStatusAttempts;
         const status=document.getElementById('fixture-codex-model-status')!;
         status.textContent=`人工测试 · catalogue request ${attempt}: loading (500 ms delay).`;status.dataset.attempts=String(attempt);

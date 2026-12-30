@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SETTINGS, emptyIndex } from '../src/core/types';
+import { CodexCatalogue } from '../src/codex/catalogue';
+import { ANTIGRAVITY_PROVIDER_ID, type CodexEvent } from '../src/codex/types';
 import { mountNativeSettings, type PanelActions, type PanelModel } from '../src/settings/native-panel';
 
 const nativeDialog = () => {
@@ -153,8 +155,8 @@ describe('native settings integration', () => {
     expect(document.getElementById('opt-settings-panel')!.textContent).toContain('Storage unavailable');
   });
 
-  it.each([undefined, '11111111-2222-3333-4444-555555555555'])('offers opt-in conversation naming with either provider (%s)', async providerId => {
-    if (providerId) model.codexProviders = [{ id: providerId, name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'test', hasKey: true }];
+  it.each([undefined, ANTIGRAVITY_PROVIDER_ID, '11111111-2222-3333-4444-555555555555'])('offers opt-in conversation naming with each provider (%s)', async providerId => {
+    if (providerId && providerId!==ANTIGRAVITY_PROVIDER_ID) model.codexProviders = [{ id: providerId, name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'test', hasKey: true }];
     model.codex = { enabled: true, providerId, model: '', effort: '', instructions: '', contextMode: 'project' };
     actions.setCodexAskForTitle = vi.fn(async enabled => { model.codexAskForTitle = enabled; });
     actions.saveCodex = vi.fn(async () => {});
@@ -344,7 +346,10 @@ describe('native settings integration', () => {
     const reload=details.parentElement!.querySelector<HTMLButtonElement>('[data-opt-action="refresh"]')!;
     expect(details.contains(reload)).toBe(false);
     expect(reload.textContent).toBe('Reload commands and packages');
-    expect(document.getElementById(reload.getAttribute('aria-describedby')!)?.textContent).toBeTruthy();
+    const hint=document.getElementById(reload.getAttribute('aria-describedby')!)!;
+    expect(details.contains(hint)).toBe(false);
+    expect(hint.textContent).toContain('Reload for missing commands');
+    expect(hint.textContent).toContain('Reconnect if preview');
     panel.update();panel.update();
     expect(details.parentElement!.querySelector('[data-opt-action="refresh"]')).toBe(reload);
     reload.click();await flush();expect(actions.refresh).toHaveBeenCalledOnce();expect(details.open).toBe(false);
@@ -416,6 +421,73 @@ describe('native settings integration', () => {
     expect(model.settings).toMatchObject({completion:true,preview:false});
     expect(document.getElementById('opt-completion')).toBe(completion);
     expect(document.getElementById('opt-preview')).toBe(preview);
+  });
+
+  it('keeps the last valid file name and explains how to choose a path without silently reverting on save', async () => {
+    model.settings.autoFileName='defs.sty';
+    nativeDialog();await flush();openPreview();
+    const filename=()=>document.getElementById('opt-auto-name') as HTMLInputElement;
+    const hint=()=>document.getElementById(filename().getAttribute('aria-describedby')!)!;
+    for (const bad of ['', 'config/notation.sty']) {
+      filename().focus();filename().value='config';filename().dispatchEvent(new Event('input'));
+      filename().value=bad;filename().dispatchEvent(new Event('input'));filename().blur();await flush();
+      expect(filename().getAttribute('aria-invalid')).toBe('true');
+      expect(hint().textContent).toContain('手动指定');
+      expect(actions.save).not.toHaveBeenCalled();
+    }
+    document.documentElement.lang='en';await flush();
+    expect(filename().value).toBe('config/notation.sty');
+    expect(hint().textContent).toContain('Not saved');
+    document.querySelector<HTMLButtonElement>('[data-opt-action="defaults"]')!.click();await flush();
+    expect(actions.defaults).not.toHaveBeenCalled();
+    expect(model.settings.autoFileName).toBe('defs.sty');
+    filename().focus();filename().value='notation.sty';filename().dispatchEvent(new Event('input'));filename().blur();await flush();
+    expect(filename().getAttribute('aria-invalid')).toBe('false');
+    expect(hint().textContent).not.toContain('Not saved');
+    expect(model.settings.autoFileName).toBe('notation.sty');
+  });
+
+  it('never saves a paused folder prefix and retains the previous name after reopening', async () => {
+    model.files.push({id:'3',path:'defs/extra.tex',kind:'doc'});
+    const dialog=nativeDialog();await flush();openPreview();
+    const filename=()=>document.getElementById('opt-auto-name') as HTMLInputElement;
+    filename().focus();vi.useFakeTimers();
+    try {
+      filename().value='defs';filename().dispatchEvent(new Event('input'));
+      await vi.advanceTimersByTimeAsync(420);
+      expect(actions.save).not.toHaveBeenCalled();
+      filename().value='defs/extra.tex';filename().dispatchEvent(new Event('input'));filename().blur();
+      await vi.advanceTimersByTimeAsync(420);
+      expect(filename().getAttribute('aria-invalid')).toBe('true');
+      expect(actions.save).not.toHaveBeenCalled();
+    } finally {vi.useRealTimers();}
+    dialog.remove();await flush();nativeDialog();await flush();openPreview();
+    expect(filename().value).toBe('macros.sty');
+  });
+
+  it('restores the pre-edit name even after a dot-containing prefix has been written', async () => {
+    nativeDialog();await flush();openPreview();
+    const input=document.getElementById('opt-auto-name') as HTMLInputElement;
+    input.focus();vi.useFakeTimers();
+    try {
+      input.value='something.tex';input.dispatchEvent(new Event('input'));await vi.advanceTimersByTimeAsync(420);
+      expect(model.settings.autoFileName).toBe('something.tex');
+      input.value='something.tex/defs.tex';input.dispatchEvent(new Event('input'));input.blur();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(model.settings.autoFileName).toBe('macros.sty');
+      expect(input.validationMessage).toContain('未保存');
+    } finally {vi.useRealTimers();}
+  });
+
+  it('reports missing or ambiguous filenames and clears the hint after rediscovery', async () => {
+    document.documentElement.lang='en';nativeDialog();await flush();openPreview();
+    const hint=document.getElementById('opt-auto-name-hint')!;
+    expect(hint.textContent).toContain('No matching file');
+    model.files=[...model.files,{id:'3',path:'defs/macros.sty',kind:'doc'}];panel.update();
+    expect(hint.textContent).toContain('Enter a file name');
+    model.files=[...model.files,{id:'4',path:'macros.sty',kind:'doc'}];panel.update();
+    expect(hint.textContent).toContain('Several files');
+    expect(actions.save).not.toHaveBeenCalled();
   });
 
   it('debounces the filename while preserving focus and flushes it on blur', async () => {
@@ -745,7 +817,7 @@ describe('native settings integration', () => {
     expect(actions.save).toHaveBeenCalledWith(expect.objectContaining({previewEngine:'tex',extraFilesMode:'manual',extraFiles:['config/notation.sty']}));
   });
 
-  it('lists detected preview sources in natural order and changes only their preview selection and priority', async () => {
+  it('lists highest priority first but keeps the stored loading order and completion unchanged', async () => {
     model.index.previewSources=[
       {id:'package:physics',kind:'package',name:'physics',packageName:'physics'},
       {id:'file:config/notation.sty',kind:'file',name:'config/notation.sty',path:'config/notation.sty',packageName:'config/notation'},
@@ -756,16 +828,16 @@ describe('native settings integration', () => {
     expect(details.previousElementSibling?.querySelector('#opt-preview-engine')).not.toBeNull();
     details.open=true;
     const rows=()=>[...details.querySelectorAll<HTMLElement>('[data-preview-source]')];
-    expect(rows().map(row=>row.dataset.previewSource)).toEqual(['package:physics','file:config/notation.sty']);
+    expect(rows().map(row=>row.dataset.previewSource)).toEqual(['file:config/notation.sty','package:physics']);
     expect(rows().every(row=>row.querySelector<HTMLInputElement>('input')!.checked)).toBe(true);
     expect(rows()[0].querySelector<HTMLButtonElement>('button')!.disabled).toBe(true);
     expect(rows()[1].querySelectorAll<HTMLButtonElement>('button')[1].disabled).toBe(true);
     expect(actions.save).not.toHaveBeenCalled();
-    const checkbox=rows()[0].querySelector<HTMLInputElement>('input')!;
+    const checkbox=rows()[1].querySelector<HTMLInputElement>('input')!;
     checkbox.checked=false;checkbox.dispatchEvent(new Event('change'));
     const up=rows()[1].querySelector<HTMLButtonElement>('button')!;
-    expect(up.getAttribute('aria-label')).toContain('降低优先级');up.focus();up.click();
-    expect(rows().map(row=>row.dataset.previewSource)).toEqual(['file:config/notation.sty','package:physics']);
+    expect(up.getAttribute('aria-label')).toContain('提高优先级');up.focus();up.click();
+    expect(rows().map(row=>row.dataset.previewSource)).toEqual(['package:physics','file:config/notation.sty']);
     expect(document.activeElement).toBe(rows()[0].querySelector('input'));
     await flush();
     expect(actions.save).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -786,7 +858,7 @@ describe('native settings integration', () => {
     nativeDialog();await flush();openPreview();
     (document.getElementById('opt-preview-sources') as HTMLDetailsElement).open=true;
     const rows=()=>[...document.querySelectorAll<HTMLElement>('#opt-preview-source-list [data-preview-source]')];
-    const checkbox=rows()[0].querySelector<HTMLInputElement>('input')!;
+    const checkbox=rows()[1].querySelector<HTMLInputElement>('input')!;
     checkbox.checked=false;checkbox.dispatchEvent(new Event('change'));
     rows()[1].querySelector<HTMLButtonElement>('button')!.click();
     model.index.previewSources=[model.index.previewSources[0],
@@ -794,21 +866,47 @@ describe('native settings integration', () => {
       {id:'file:defs/extra.tex',kind:'file',name:'defs/extra.tex',path:'defs/extra.tex'},
     ];
     panel.update();
-    expect(rows().map(row=>row.dataset.previewSource)).toEqual(['file:macros.sty','package:physics','package:amsmath','file:defs/extra.tex']);
-    expect(rows().map(row=>row.querySelector<HTMLInputElement>('input')!.checked)).toEqual([true,false,true,true]);
-    const focused=rows()[1].querySelector<HTMLInputElement>('input')!;focused.focus();
+    expect(rows().map(row=>row.dataset.previewSource)).toEqual(['file:defs/extra.tex','package:amsmath','package:physics','file:macros.sty']);
+    expect(rows().map(row=>row.querySelector<HTMLInputElement>('input')!.checked)).toEqual([true,true,false,true]);
+    const focused=rows()[2].querySelector<HTMLInputElement>('input')!;focused.focus();
     document.getElementById('opt-preview-source-list')!.scrollTop=24;
     document.documentElement.lang='en';await flush();
     expect((document.getElementById('opt-preview-sources') as HTMLDetailsElement).open).toBe(true);
     expect(document.getElementById('opt-preview-source-list')!.scrollTop).toBe(24);
     expect(document.activeElement?.getAttribute('aria-label')).toBe('Use physics in formula previews');
-    expect(rows()[0].querySelector('button')?.getAttribute('aria-label')).toBe('Move macros.sty up · lower priority');
+    expect(rows()[3].querySelector('button')?.getAttribute('aria-label')).toBe('Move macros.sty up · higher priority');
     expect(document.getElementById('opt-preview-sources')?.textContent).not.toMatch(/[\p{Script=Han}]/u);
     document.querySelector<HTMLButtonElement>('[data-opt-action="defaults"]')!.click();await flush();
     expect(actions.defaults).toHaveBeenCalledWith(expect.objectContaining({previewSources:[
       {id:'file:macros.sty',enabled:true},{id:'package:physics',enabled:false},
     ]}));
     expect(model.settings.previewSources).toEqual([{id:'file:macros.sty',enabled:true},{id:'package:physics',enabled:false}]);
+  });
+
+  it('remembers manual priority after moving a source back and preserves exclusions when returning to document order', async()=>{
+    model.index.previewSources=[
+      {id:'file:main.tex',kind:'file',name:'main.tex'},
+      {id:'file:part.tex',kind:'file',name:'part.tex'},
+    ];
+    const dialog=nativeDialog();await flush();openPreview();
+    const mode=()=>document.getElementById('opt-preview-order') as HTMLSelectElement;
+    const rows=()=>[...document.querySelectorAll<HTMLElement>('#opt-preview-source-list [data-preview-source]')];
+    expect(mode().value).toBe('document');
+    for(let i=0;i<2;i++)rows()[1].querySelector('button')!.click();
+    await flush();
+    expect(model.settings.previewOrder).toBe('manual');
+    expect(rows()[0].dataset.previewSource).toBe('file:part.tex');
+    dialog.remove();await flush();nativeDialog();await flush();openPreview();
+    expect(mode().value).toBe('manual');
+    rows()[0].querySelector('input')!.click();
+    mode().value='document';mode().dispatchEvent(new Event('change'));await flush();
+    expect(model.settings.previewOrder).toBe('document');
+    expect(model.settings.previewSources?.[1].enabled).toBe(false);
+    mode().value='manual';mode().dispatchEvent(new Event('change'));await flush();
+    expect(model.settings.previewOrder).toBe('manual');
+    document.getElementById('opt-reset-preview-sources')!.click();await flush();
+    expect(model.settings.previewOrder).toBeUndefined();
+    expect(mode().value).toBe('document');
   });
 
   it('automatically saves reset preview sources without changing file discovery',async()=>{
@@ -833,7 +931,7 @@ describe('native settings integration', () => {
     expect(children.hidden).toBe(true);
     parent.click();
     expect(parent.getAttribute('aria-expanded')).toBe('true');expect(children.hidden).toBe(false);
-    expect([...children.querySelectorAll('[role=tab]')].map(node=>node.textContent)).toEqual(['LaTeX 预览','Codex Assistant']);
+    expect([...children.querySelectorAll('[role=tab]')].map(node=>node.textContent)).toEqual(['LaTeX Tools','Codex Assistant']);
     expect(document.getElementById('editor-tab')?.getAttribute('aria-selected')).toBe('true');
     expect(document.getElementById('opt-settings-panel')!.hidden).toBe(true);
     expect(document.getElementById('opt-preview-engine')).toBeNull();
@@ -904,10 +1002,255 @@ describe('native settings integration', () => {
     expect(actions.saveCodex).toHaveBeenCalledTimes(3);
   });
 
-  it('discards Codex permissions on switching to an API and never restores them implicitly',async()=>{
+  it('restores a saved Antigravity variant and only offers exact matching effort IDs',async()=>{
+    document.documentElement.lang='en';
+    model.codex={enabled:true,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'synth-a-xhigh',
+      model:'codex-saved',effort:'max',instructions:'',contextMode:'selection'};
+    model.codexModels=[
+      {id:'synth-a-xhigh',displayName:'Sample A (XHigh)'},{id:'synth-a-medium',displayName:'Sample A (Medium)'},
+      {id:'synth-a-low',displayName:'Sample A (Low)'},{id:'synth-b-low',displayName:'Sample B (Low)'},
+      {id:'synth-b-high',displayName:'Sample B (High)'},{id:'orchestrator',displayName:'Orchestrator (Carbon)'},
+    ];
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    const dialog=nativeDialog();await flush();openCodex();
+    const models=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    expect(models.closest('.ide-setting')!.nextElementSibling?.nextElementSibling).toBe(effort.closest('.ide-setting'));
+    expect(effort.labels![0].textContent).toBe('Reasoning effort');
+    expect(effort.getAttribute('aria-describedby')).toBe('opt-codex-effort-description');
+    expect([...models.options].map(o=>o.text)).toEqual(['Follow Antigravity','Sample A','Sample B','Orchestrator (Carbon)']);
+    expect(models.selectedOptions[0].text).toBe('Sample A');
+    expect([...effort.options].map(o=>o.value)).toEqual(['low','medium','xhigh']);
+    expect(effort.value).toBe('xhigh');
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+    effort.value='low';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({apiModel:'synth-a-low',effort:'max',model:'codex-saved'});
+    expect(model.codex).not.toHaveProperty('apiEffort');
+    expect(models.selectedOptions[0].text).toBe('Sample A');
+    models.value='synth-b-high';models.dispatchEvent(new Event('change'));
+    expect([...effort.options].map(o=>o.value)).toEqual(['low','high']);
+    effort.value='low';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex?.apiModel).toBe('synth-b-low');
+    models.value='orchestrator';models.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(effort.disabled).toBe(true);expect(effort.selectedOptions[0].text).toBe('Fixed');
+    expect(model.codex?.apiModel).toBe('orchestrator');
+    models.value='synth-a-medium';models.dispatchEvent(new Event('change'));
+    expect(effort.value).toBe('low');expect(effort.disabled).toBe(false);
+    await panel.flushCodexSettings();expect(model.codex?.apiModel).toBe('synth-a-low');
+    effort.value='xhigh';effort.dispatchEvent(new Event('change'));dialog.remove();await panel.flushCodexSettings();
+    expect(model.codex?.apiModel).toBe('synth-a-xhigh');
+    nativeDialog();await flush();openCodex();
+    expect((document.getElementById('opt-codex-effort') as HTMLSelectElement).value).toBe('xhigh');
+  });
+
+  it('keeps the exact saved variant if the CLI no longer advertises it',async()=>{
+    model.codex={enabled:true,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'test-high',model:'',effort:'',instructions:'',contextMode:'project'};
+    model.codexModels=[{id:'test-low',displayName:'Test (Low)'}];
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    nativeDialog();await flush();openCodex();
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    expect(select.value).toBe('test-high');expect(effort.disabled).toBe(true);
+    model.codexModels.push({id:'test-high',displayName:'Test (High)'});panel.update();
+    expect(select.selectedOptions[0].text).toBe('Test');
+    expect(effort.value).toBe('high');expect(effort.disabled).toBe(false);
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+  });
+
+  it('scopes DeepSeek and compatible API effort to a single source and model',async()=>{
+    const id='11111111-2222-3333-4444-555555555555',other='22222222-2222-3333-4444-555555555555';
+    model.codexProviders=[{id,name:'DS',baseUrl:'https://api.deepseek.com/v1',model:'flash',hasKey:true},
+      {id:other,name:'Other',baseUrl:'https://example.invalid/v1',model:'reasoner',hasKey:true}];
+    model.codex={enabled:true,providerId:id,model:'codex-model',effort:'xhigh',instructions:'',contextMode:'project'};
+    model.codexModels=[{id:'flash',displayName:'Flash'},{id:'pro',displayName:'Pro'}];
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    nativeDialog();await flush();openCodex();
+    const provider=document.getElementById('opt-codex-provider') as HTMLSelectElement;
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    expect(effort.labels![0].textContent).toBe('思考强度');
+    expect([...effort.options].map(o=>o.value)).toEqual(['','none','low','high','max']);
+    expect(effort.value).toBe('');
+    effort.value='none';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({apiEffort:'none',effort:'xhigh'});
+    select.value='pro';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(effort.value).toBe('');expect(model.codex).not.toHaveProperty('apiEffort');
+    effort.value='max';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({apiModel:'pro',apiEffort:'max',effort:'xhigh'});
+    select.value='';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(effort.value).toBe('none');expect(model.codex).not.toHaveProperty('apiModel');
+    select.value='pro';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(effort.value).toBe('max');
+    provider.value=other;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).not.toHaveProperty('apiEffort');
+    model.codexModels=[{id:'reasoner',displayName:'Reasoner',efforts:['high','low']}];panel.update();
+    expect([...effort.options].map(o=>o.value)).toEqual(['','low','high']);
+    effort.value='high';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex?.apiEffort).toBe('high');
+    effort.value='';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).not.toHaveProperty('apiEffort');
+    provider.value='';provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(effort.value).toBe('xhigh');
+  });
+
+  it('uses an exact API model variant instead of an additional effort parameter',async()=>{
+    const id='11111111-2222-3333-4444-555555555555';
+    model.codexProviders=[{id,name:'Other',baseUrl:'https://example.invalid/v1',model:'sample-low',hasKey:true}];
+    model.codex={enabled:true,providerId:id,model:'',effort:'',instructions:'',contextMode:'project'};
+    model.codexModels=['sample-low','sample-high','other'].map(id=>({id,displayName:id}));
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    nativeDialog();await flush();openCodex();
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    expect(select.value).toBe('');expect(effort.value).toBe('low');
+    expect([...effort.options].map(o=>o.value)).toEqual(['low','high']);
+    effort.value='high';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(select.selectedOptions[0].text).toBe('sample');
+    expect(model.codex?.apiModel).toBe('sample-high');
+    expect(model.codex).not.toHaveProperty('apiEffort');
+    select.value='other';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(effort.value).toBe('');
+    expect(document.getElementById('opt-codex-effort-description')!.textContent).toContain('API 支持');
+    effort.value='max';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({apiModel:'other',apiEffort:'max'});
+  });
+
+  it('offers Antigravity without an API profile and keeps Codex as the default with its own preferences',async()=>{
+    document.documentElement.lang='en';
+    model.codex={enabled:true,model:'codex-model',effort:'high',instructions:'Preserve notation',contextMode:'project',accessMode:'research'};
+    model.codexModels=[{id:'codex-model',displayName:'Codex model'}];
+    actions.saveCodex=vi.fn(async next=>{
+      if(next.providerId!==model.codex?.providerId){model.codexModels=[];model.codexModelsLoading=true;}
+      model.codex={...next};
+    });
+    nativeDialog();await flush();openCodex();
+    const provider=document.getElementById('opt-codex-provider') as HTMLSelectElement;
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    expect(provider.value).toBe('');
+    expect([...provider.options].map(option=>option.text)).toEqual(['Codex (default)','Antigravity']);
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+    provider.value=ANTIGRAVITY_PROVIDER_ID;provider.dispatchEvent(new Event('change'));
+    expect([...select.options].map(option=>option.text)).toEqual(['Follow Antigravity']);
+    await panel.flushCodexSettings();
+    expect(select.disabled).toBe(true);
+    expect(model.codex).not.toHaveProperty('accessMode');
+    expect(model.codex).not.toHaveProperty('apiModel');
+    expect(provider.closest('.ide-setting')?.nextElementSibling).toBe(select.closest('.ide-setting'));
+    expect(provider.getAttribute('aria-describedby')).toContain('opt-codex-api-details');
+    expect(document.getElementById('opt-codex-api-details')!.textContent).toContain('official Antigravity CLI (agy)');
+    expect(document.getElementById('opt-codex-api-details')!.textContent).toContain('selection with nearby text or the complete project text');
+    expect(document.getElementById('opt-codex-setup')!.textContent).toContain('do not sync to Codex Desktop');
+    expect((document.getElementById('opt-codex-effort') as HTMLSelectElement).disabled).toBe(true);
+    expect(document.getElementById('opt-codex-effort')!.closest('[hidden]')).toBeNull();
+    for(const id of ['access-mode','api-model-id','api-budget'])expect(document.getElementById('opt-codex-'+id)!.closest('[hidden]')).not.toBeNull();
+    for(const id of ['context','ask-for-title','instructions'])expect(document.getElementById('opt-codex-'+id)!.closest('[hidden]')).toBeNull();
+    model.codexModels=[{id:'model-fast',displayName:'Fast'},{id:'model-pro',displayName:'Pro'}];
+    model.codexModelsLoading=false;panel.update();
+    expect(select.disabled).toBe(false);
+    expect([...select.options].map(option=>option.text)).toEqual(['Follow Antigravity','Fast','Pro']);
+    select.value='model-pro';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'model-pro',model:'codex-model',effort:'high',instructions:'Preserve notation'});
+    const enabled=document.getElementById('opt-codex-enabled') as HTMLInputElement;
+    model.codexBusy=true;panel.update();
+    expect(enabled.disabled).toBe(true);expect(provider.disabled).toBe(true);
+    model.codexBusy=false;panel.update();
+    enabled.click();await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({enabled:false,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'model-pro'});
+    enabled.click();await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({enabled:true,providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'model-pro'});
+    select.value='';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).not.toHaveProperty('apiModel');
+    select.value='model-fast';select.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    provider.value='';provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).not.toHaveProperty('providerId');
+    expect(model.codex).not.toHaveProperty('apiModel');
+    expect(select.value).toBe('codex-model');
+    expect((document.getElementById('opt-codex-effort') as HTMLSelectElement).value).toBe('high');
+    expect(document.getElementById('opt-codex-effort')!.closest('[hidden]')).toBeNull();
+  });
+
+  it('separates Antigravity from custom API settings and ignores conflicting profiles',async()=>{
+    const id='11111111-2222-3333-4444-555555555555';
+    const profile={id,name:'DeepSeek',baseUrl:'https://api.deepseek.com',model:'test',hasKey:true};
+    model.codexProviders=[profile,{...profile,id:ANTIGRAVITY_PROVIDER_ID,name:'Duplicate'}];
+    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'project',providerId:id,
+      apiModel:'custom-api-model',apiMaxReadRounds:12,apiMaxToolCalls:20,apiTimeoutSeconds:120};
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    nativeDialog();await flush();openCodex();
+    const provider=document.getElementById('opt-codex-provider') as HTMLSelectElement;
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    expect([...provider.options].map(option=>option.text)).toEqual(['Codex（默认）','Antigravity','DeepSeek']);
+    expect(select.value).toBe('__custom__');
+    provider.value=ANTIGRAVITY_PROVIDER_ID;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toEqual({enabled:true,model:'',effort:'',instructions:'',contextMode:'project',providerId:ANTIGRAVITY_PROVIDER_ID,
+      providerPreferences:{external:{[id]:{apiModel:'custom-api-model',apiMaxReadRounds:12,apiMaxToolCalls:20,apiTimeoutSeconds:120}}}});
+    expect([...select.options].map(option=>option.text)).toEqual(['跟随 Antigravity']);
+    expect(document.getElementById('opt-codex-api-details')!.textContent).toContain('无需填写 API 密钥');
+    expect(document.getElementById('opt-codex-setup')!.textContent).toContain('保存在本机');
+    expect((document.getElementById('opt-codex-api-model-id') as HTMLInputElement).disabled).toBe(true);
+    expect((document.getElementById('opt-codex-api-read-rounds') as HTMLInputElement).disabled).toBe(true);
+    provider.value=id;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(document.getElementById('opt-codex-api-details')!.textContent).toContain(profile.baseUrl);
+    expect(document.getElementById('opt-codex-api-details')!.textContent).toContain('本项目使用 custom-api-model');
+    expect(document.getElementById('opt-codex-api-details')!.textContent).toContain('连接默认');
+    expect((document.getElementById('opt-codex-api-read-rounds') as HTMLInputElement).value).toBe('12');
+    expect(model.codex).toMatchObject({providerId:id,apiModel:'custom-api-model',apiMaxReadRounds:12,apiMaxToolCalls:20,apiTimeoutSeconds:120});
+    expect([...select.options].map(option=>option.value)).toContain('__custom__');
+    expect(document.getElementById('opt-codex-api-budget')!.hidden).toBe(false);
+  });
+
+  it.each([
+    ['api_unavailable','Antigravity CLI (agy) is not installed.'],
+    ['auth_required','Sign in to the Antigravity CLI (agy) and try again.'],
+  ])('shows the Antigravity status error and retries discovery without changing a saved model (%s)',async(errorCode,message)=>{
+    document.documentElement.lang='en';
+    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'selection',providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'model-pro'};
+    const request=vi.fn<()=>Promise<CodexEvent>>()
+      .mockResolvedValueOnce({id:'first',type:'status',available:false,authenticated:false,models:[],retryable:false,errorCode,message})
+      .mockResolvedValueOnce({id:'retry',type:'status',available:true,authenticated:true,models:[{id:'model-pro',displayName:'Pro'}]});
+    const catalogue=new CodexCatalogue(request,()=>false,state=>{
+      model.codexModels=state.models;model.codexModelsLoading=state.loading;model.codexModelsError=state.error;panel.update();
+    });
+    actions.saveCodex=vi.fn();
+    actions.openCodex=()=>catalogue.refresh();
+    actions.checkCodex=()=>catalogue.refresh(true);
+    nativeDialog();await flush();openCodex();await flush();
+    const retry=document.querySelector<HTMLButtonElement>('[data-opt-action=codex-check]')!;
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    expect(request).toHaveBeenCalledOnce();
+    expect(document.getElementById('opt-codex-model-description')!.textContent).toBe(message);
+    expect(document.getElementById('opt-codex-status')!.textContent).toBe(message);
+    expect(select.value).toBe('model-pro');
+    expect(retry.textContent).toBe('Retry connection');expect(retry.disabled).toBe(false);
+    retry.click();expect(retry.disabled).toBe(true);await flush();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(retry.textContent).toBe('Check connection');expect(retry.disabled).toBe(false);
+    expect(select.selectedOptions[0].text).toBe('Pro');
+    expect(document.getElementById('opt-codex-model-description')!.textContent).not.toContain(message);
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+    catalogue.destroy();
+  });
+
+  it('keeps the saved Antigravity choice when missing from an updated list and ignores API connection errors',async()=>{
+    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'selection',providerId:ANTIGRAVITY_PROVIDER_ID,apiModel:'model-pro'};
+    model.codexProvidersError='No API profile';
+    model.codexModels=[{id:'model-fast',displayName:'Fast'}];
+    actions.saveCodex=vi.fn();
+    nativeDialog();await flush();openCodex();
+    const select=document.getElementById('opt-codex-model') as HTMLSelectElement;
+    expect(select.value).toBe('model-pro');
+    expect(document.getElementById('opt-codex-api-details')!.textContent).not.toContain('No API profile');
+    expect(document.getElementById('opt-codex-model-description')!.textContent).toContain('不在当前列表中');
+    model.codexModels=[{id:'model-pro',displayName:'Pro'}];panel.update();
+    expect(select.selectedOptions[0].text).toBe('Pro');
+    expect(document.getElementById('opt-codex-model-description')!.textContent).toContain('Antigravity');
+    expect(actions.saveCodex).not.toHaveBeenCalled();
+  });
+
+  it.each(['research','full'] as const)('isolates %s access from external sources and restores it when returning to Codex',async(mode)=>{
     const id='11111111-2222-3333-4444-555555555555';
     model.codexProviders=[{id,name:'DeepSeek',baseUrl:'https://api.deepseek.com',model:'test',hasKey:true}];
-    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'project',accessMode:'full'};
+    model.codex={enabled:true,model:'',effort:'',instructions:'',contextMode:'project',accessMode:mode};
     actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
     nativeDialog();await flush();openCodex();
     const select=document.getElementById('opt-codex-access-mode') as HTMLSelectElement;
@@ -915,9 +1258,14 @@ describe('native settings integration', () => {
     provider.value=id;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
     expect(select.disabled).toBe(true);expect(select.closest<HTMLElement>('.ide-setting')!.hidden).toBe(true);
     expect(model.codex).not.toHaveProperty('accessMode');
+    expect(document.getElementById('opt-codex-provider-description')!.textContent).toContain(mode==='research'?'联网研究':'完整 Codex');
     chooseAccess('research');expect(actions.saveCodex).toHaveBeenCalledTimes(1);
     provider.value='';provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
     expect(select.disabled).toBe(false);expect(select.closest<HTMLElement>('.ide-setting')!.hidden).toBe(false);
+    expect(select.value).toBe(mode);expect(model.codex?.accessMode).toBe(mode);
+    chooseAccess('project');await panel.flushCodexSettings();
+    provider.value=id;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    provider.value='';provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
     expect(select.value).toBe('project');expect(model.codex).not.toHaveProperty('accessMode');
   });
 
@@ -1191,6 +1539,93 @@ describe('native settings integration', () => {
     expect(document.activeElement).toBe(instructions);expect(actions.saveCodex).toHaveBeenCalledTimes(1);
   });
 
+  it('groups native controls by task with connection actions before conversation preferences',async()=>{
+    document.documentElement.lang='en';
+    actions.inspectProjectCache=vi.fn(async()=>'Empty');
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    const id='11111111-2222-3333-4444-555555555555';
+    model.codexProviders=[{id,name:'Example API',baseUrl:'https://example.invalid',model:'demo',hasKey:true}];
+    nativeDialog();await flush();openCodex();
+    const connection=document.getElementById('opt-codex-connection')!;
+    expect(connection.querySelector('legend')?.textContent).toBe('Model and connection');
+    expect(connection.querySelector('[data-opt-action=codex-check]')?.classList.contains('btn-primary')).toBe(true);
+    const provider=document.getElementById('opt-codex-provider') as HTMLSelectElement;
+    expect(provider.closest('.ide-setting')?.querySelector('[data-opt-action=codex-manage-providers]')).toBeTruthy();
+    const refresh=connection.querySelector<HTMLElement>('[data-opt-action=codex-refresh-providers]')!;
+    expect(refresh.hidden).toBe(true);
+    expect((document.getElementById('opt-codex-conversation') as HTMLDetailsElement).open).toBe(false);
+    expect((document.getElementById('opt-codex-project') as HTMLDetailsElement).open).toBe(true);
+    expect((document.getElementById('opt-codex-diagnostics') as HTMLDetailsElement).open).toBe(false);
+    provider.value=id;provider.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(refresh.hidden).toBe(false);
+    const budget=document.getElementById('opt-codex-api-budget') as HTMLDetailsElement;
+    expect(budget.hidden).toBe(false);expect(budget.open).toBe(false);
+    budget.open=true;
+    const summary=document.getElementById('opt-codex-defaults-summary')!;
+    expect(summary.textContent).toContain('Example API');expect(summary.textContent).toContain('64 rounds');
+    const rounds=document.getElementById('opt-codex-api-read-rounds') as HTMLInputElement;
+    rounds.value='15';rounds.dispatchEvent(new Event('blur'));await panel.flushCodexSettings();
+    expect(summary.textContent).toContain('15 rounds');
+    document.documentElement.lang='zh';await flush();
+    expect((document.getElementById('opt-codex-api-budget') as HTMLDetailsElement).open).toBe(true);
+    expect(document.getElementById('opt-codex-defaults-summary')!.textContent).toContain('15 轮');
+  });
+
+  it('restores saved defaults on a trusted click and replaces the draft without leaking project instructions',async()=>{
+    const instructions='Only for this project';
+    model.codex={enabled:true,model:'old',effort:'low',instructions,contextMode:'project'};
+    model.codexModels=[{id:'old',displayName:'Old model'},{id:'new',displayName:'New model'}];
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    actions.restoreCodexDefaults=vi.fn(async()=>{
+      model.codex={...model.codex!,model:'new',effort:'high',contextMode:'selection'};
+      model.codexPanelPosition='right';
+    });
+    nativeDialog();await flush();openCodex();
+    const button=document.querySelector<HTMLButtonElement>('[data-opt-action=codex-restore-defaults]')!;
+    const summary=()=>document.getElementById('opt-codex-defaults-summary')!.textContent;
+    expect(summary()).toContain('Old model');expect(summary()).not.toContain(instructions);
+    button.click();await flush();expect(actions.restoreCodexDefaults).not.toHaveBeenCalled();
+    const conversation=document.getElementById('opt-codex-conversation') as HTMLDetailsElement;
+    conversation.open=true;
+    button.onclick!.call(button,{isTrusted:true} as PointerEvent);await flush();
+    expect(actions.restoreCodexDefaults).toHaveBeenCalledOnce();
+    expect(summary()).toContain('New model');expect(summary()).toContain('普通上下文');
+    expect((document.getElementById('opt-codex-conversation') as HTMLDetailsElement).open).toBe(true);
+    expect((document.getElementById('opt-codex-instructions') as HTMLTextAreaElement).value).toBe(instructions);
+    expect((document.getElementById('opt-codex-position') as HTMLSelectElement).value).toBe('right');
+    const effort=document.getElementById('opt-codex-effort') as HTMLSelectElement;
+    expect(effort.value).toBe('high');
+    effort.value='medium';effort.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    expect(model.codex).toMatchObject({model:'new',instructions,effort:'medium',contextMode:'selection'});
+  });
+
+  it('offers translated helper installation guidance only for missing native hosts',async()=>{
+    model.codexModelsError='Codex/API helper not detected. See installation instructions in assistant settings.';
+    nativeDialog();await flush();openCodex();
+    const guide=()=>document.getElementById('opt-codex-helper-guide')!;
+    expect(guide().hidden).toBe(false);
+    expect(guide().textContent).toContain('安装 Codex/API 连接程序');
+    expect(guide().textContent).toContain('native/install_codex.py');expect(guide().textContent).toContain('scripts/windows-acceptance.py');
+    expect(document.getElementById('opt-codex-status')?.textContent).toContain('未检测到本机');
+    document.documentElement.lang='en';await flush();
+    expect(guide().textContent).toContain('Install the Codex/API helper');
+    model.codexModelsError='Other error';panel.update();
+    expect(guide().hidden).toBe(true);
+  });
+
+  it('keeps a raw diagnostic in collapsed details and clears it as soon as the connection recovers',async()=>{
+    model.codexModelsError='Codex account/read failed: {"code":-32603,"message":"synthetic detail"}';
+    nativeDialog();await flush();openCodex();
+    const details=document.getElementById('opt-codex-connection-error') as HTMLDetailsElement;
+    expect(details.open).toBe(false);expect(details.hidden).toBe(false);
+    expect(details.querySelector('pre')?.textContent).toBe(model.codexModelsError);
+    expect(document.getElementById('opt-codex-status')?.textContent).toContain('未能加载模型');
+    expect(document.getElementById('opt-codex-model-description')?.textContent).not.toContain('synthetic detail');
+    details.open=true;panel.update();expect(details.open).toBe(true);
+    model.codexModelsError=undefined;panel.update();
+    expect(details.hidden).toBe(true);expect(details.querySelector('pre')?.textContent).toBe('');
+  });
+
   it('keeps defaults unavailable while an independent interaction preference is being saved',async()=>{
     let finish!:()=>void;
     actions.setCodexPosition=vi.fn(async position=>{await new Promise<void>(resolve=>{finish=resolve;});model.codexPanelPosition=position;});
@@ -1254,7 +1689,7 @@ describe('native settings integration', () => {
     const instructions=document.getElementById('opt-codex-instructions') as HTMLTextAreaElement;
     instructions.value='Use local notation';instructions.dispatchEvent(new Event('input'));instructions.focus();instructions.setSelectionRange(4,9);
     document.documentElement.lang='en';await flush();
-    expect(document.getElementById('opt-settings-preview-tab')?.textContent).toBe('LaTeX Preview');
+    expect(document.getElementById('opt-settings-preview-tab')?.textContent).toBe('LaTeX Tools');
     const restored=document.getElementById('opt-codex-instructions') as HTMLTextAreaElement;
     expect(restored.value).toBe('Use local notation');expect(document.activeElement).toBe(restored);
     expect([restored.selectionStart,restored.selectionEnd]).toEqual([4,9]);
@@ -1283,8 +1718,9 @@ describe('native settings integration', () => {
     actions.saveCodex=vi.fn(async()=>{});actions.checkCodex=vi.fn(async()=>{});actions.defaultsCodex=vi.fn(async()=>{});
     nativeDialog();await flush();openCodex();
     const sync=document.querySelector<HTMLButtonElement>('[data-opt-action=codex-sync-project]')!;
-    expect([...sync.parentElement!.querySelectorAll<HTMLButtonElement>('button')].map(button=>button.textContent))
-      .toEqual(['Check connection','Set as default','Sync project cache']);
+    expect(sync.closest('#opt-codex-project')).toBeTruthy();
+    expect(document.querySelector('#opt-codex-connection [data-opt-action=codex-check]')?.textContent).toBe('Check connection');
+    expect(document.querySelector('#opt-codex-default-row [data-opt-action=codex-defaults]')?.textContent).toBe('Set as default');
     expect(sync.className).toBe('btn btn-sm btn-secondary');expect(sync.type).toBe('button');
     expect(sync.disabled).toBe(false);sync.click();sync.click();panel.update();
     expect(actions.onSyncProjectCache).toHaveBeenCalledTimes(1);expect(sync.disabled).toBe(true);expect(sync.getAttribute('aria-busy')).toBe('true');
@@ -1402,7 +1838,7 @@ describe('native settings integration', () => {
     expect(retry.textContent).toBe('检查连接');
   });
 
-  it('uses supported reasoning efforts while preserving a saved unavailable effort explicitly',async()=>{
+  it('shows an existing unavailable effort on load but does not carry it to a different model',async()=>{
     model.codex={enabled:true,model:'model-one',effort:'xhigh',instructions:'',contextMode:'project'};
     model.codexModels=[{id:'model-one',displayName:'One',efforts:['low','high','max']},{id:'model-two',displayName:'Two',efforts:['minimal','medium']}];
     nativeDialog();await flush();openCodex();
@@ -1411,8 +1847,27 @@ describe('native settings integration', () => {
     expect(effort.selectedOptions[0].textContent).toContain('此模型不支持');
     const selected=document.getElementById('opt-codex-model') as HTMLSelectElement;
     selected.value='model-two';selected.dispatchEvent(new Event('change'));
-    expect([...effort.options].map(o=>o.value)).toEqual(['','minimal','medium','xhigh']);
-    expect(effort.value).toBe('xhigh');
+    expect([...effort.options].map(o=>o.value)).toEqual(['','minimal','medium']);
+    expect(effort.value).toBe('');
+    expect(document.getElementById('opt-codex-effort-description')!.textContent).toContain('不支持原档位');
+  });
+
+  it('remembers model-specific reasoning across settings reloads without changing access',async()=>{
+    model.codex={enabled:true,model:'one',effort:'high',instructions:'',contextMode:'project',accessMode:'research'};
+    model.codexModels=[{id:'one',displayName:'One',efforts:['low','high']},{id:'two',displayName:'Two',efforts:['low']}];
+    actions.saveCodex=vi.fn(async next=>{model.codex={...next};});
+    const dialog=nativeDialog();await flush();openCodex();
+    const pick=async(id:string,value:string)=>{
+      const control=document.getElementById('opt-codex-'+id) as HTMLSelectElement;
+      control.value=value;control.dispatchEvent(new Event('change'));await panel.flushCodexSettings();
+    };
+    await pick('model','two');
+    expect(model.codex.effort).toBe('');
+    await pick('effort','low');
+    expect(document.getElementById('opt-codex-effort-description')!.textContent).not.toContain('不支持原档位');
+    dialog.remove();await flush();nativeDialog();await flush();openCodex();
+    await pick('model','one');expect(model.codex).toMatchObject({model:'one',effort:'high',accessMode:'research'});
+    await pick('model','two');expect(model.codex).toMatchObject({model:'two',effort:'low',accessMode:'research'});
   });
 
   it('supports keyboard navigation in the disclosure and returns to native tabs',async()=>{

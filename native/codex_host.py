@@ -28,13 +28,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from platform_utils import fcntl, support_directory, private_directory, private_permissions, is_link
 from desktop_ipc import DesktopIPC, DesktopIPCError, DesktopUnavailable, writer_is_busy
 from desktop_state import DesktopThreadState, DesktopAnswerTooLarge, AssistantResponse
-from api_provider import ProfileStore, APIBackend, APIError, API_BUDGET_LIMITS, api_reading_budget
+from api_provider import (ProfileStore, APIBackend, APIError, API_BUDGET_LIMITS, api_reading_budget,
+                          ANTIGRAVITY_PROVIDER_ID, AntigravityPreflightError, APIPreflightError, api_effort)
 from prompt_display import parse_generated_question
 from project_context import ProjectContextError, ProjectContextStore
 from cache_lifecycle import CacheLifecycle, CACHE_OPERATIONS, CACHE_FIELDS, validate_cache_request
 from context_transport import MAX_VALUE_BYTES, build_additional_context
 
-VERSION = "0.12.30"
+VERSION = "0.12.33"
 HOST_NAME = "com.overleaf.personal_tools.codex"
 # A 2,000-entry Unicode path manifest can exceed 2 MiB even with no content.
 # Individual operations retain their tighter validated limits.
@@ -262,12 +263,15 @@ def quotation_bytes(selection=None, answer_quote=None):
 def validate_request(value):
     if not isinstance(value, dict) or type(value.get("version")) is not int or value.get("version") != 1 or not isinstance(value.get("id"), str) or not ID_RE.fullmatch(value["id"]):
         raise HostError("Invalid request envelope.")
-    if set(value) - ({"version", "id", "op", "projectId", "accountId", "question", "selection", "answerQuote", "files", "settings", "conversationId", "cursor", "limit", "expectedConversationId", "expectedSyncRevision", "providerId", "profile", "expectedTurnId", "snapshotId", "sourceManifest", "rootPath", "uploadId", "path", "offset", "content"} | CACHE_FIELDS):
+    history_fields = {"history-list": {"historyQuery"}, "history-read": {"localOnly"}}.get(str(value.get("op")), set())
+    if set(value) - ({"version", "id", "op", "projectId", "accountId", "question", "selection", "answerQuote", "files", "settings", "conversationId", "cursor", "limit", "expectedConversationId", "expectedSyncRevision", "providerId", "profile", "expectedTurnId", "snapshotId", "sourceManifest", "rootPath", "uploadId", "path", "offset", "content"} | CACHE_FIELDS | history_fields):
         raise HostError("Unknown request fields.")
     op = value.get("op")
     provider = value.get('providerId')
     if provider is not None and (not isinstance(provider, str) or not THREAD_RE.fullmatch(provider)):
         raise HostError('Invalid API connection identity.')
+    if provider and provider.lower() == ANTIGRAVITY_PROVIDER_ID:
+        provider = ANTIGRAVITY_PROVIDER_ID
     if op in ('provider-list', 'provider-save', 'provider-delete', 'provider-test'):
         allowed = {'version','id','op'}
         if op == 'provider-list':
@@ -282,6 +286,9 @@ def validate_request(value):
                 raise HostError('An API connection identity is required.')
         if set(value) - allowed:
             raise HostError('Invalid API connection management request.')
+        managed_id = value['profile'].get('id') if op == 'provider-save' else provider
+        if isinstance(managed_id, str) and managed_id.lower() == ANTIGRAVITY_PROVIDER_ID:
+            raise HostError('Antigravity is a built-in connection. It cannot be managed as an API profile.')
         return dict(value)
     if 'profile' in value:
         raise HostError('API credentials belong in the extension connection settings.')
@@ -361,6 +368,16 @@ def validate_request(value):
         raise HostError('Source upload fields cannot be used for this operation.')
     if op.startswith("history-"):
         allowed = {"version", "id", "op", "projectId", "accountId", "cursor", "limit", "providerId"}
+        allowed.update(history_fields)
+        if "historyQuery" in value:
+            query = text(value["historyQuery"], 128, "history query", False).strip()
+            if not query:
+                raise HostError("Invalid history query.")
+            result["historyQuery"] = query
+        if "localOnly" in value:
+            if value["localOnly"] is not True or not value.get("conversationId"):
+                raise HostError("Local history preview requires a conversation.")
+            result["localOnly"] = True
         if op != "history-list":
             allowed.add("conversationId")
         if set(value) - allowed:
@@ -452,11 +469,17 @@ def validate_request(value):
         checked.append({"path": path, "content": content})
     result["files"] = checked
     settings = value.get("settings", {})
-    if not isinstance(settings, dict) or set(settings) - ({"enabled", "model", "apiModel", "effort", "instructions", "contextMode", "cacheMode", "providerId", "accessMode"} | set(API_BUDGET_LIMITS)):
+    if not isinstance(settings, dict) or set(settings) - ({"enabled", "model", "apiModel", "apiEffort", "effort", "instructions", "contextMode", "cacheMode", "providerId", "accessMode"} | set(API_BUDGET_LIMITS)):
         raise HostError("Invalid assistant settings.")
     settings = dict(settings)
     if 'accessMode' in settings and (provider or settings['accessMode'] not in ACCESS_MODES):
         raise HostError('Invalid Codex access mode. No question was sent.')
+    if provider == ANTIGRAVITY_PROVIDER_ID:
+        # Never redirect a Codex or API prompt to the CLI on a stale envelope.
+        selected = settings.get('providerId')
+        if not isinstance(selected, str) or selected.lower() != provider:
+            raise HostError('Antigravity must be selected in the current project settings. No question was sent.')
+        settings['providerId'] = provider
     if settings.get('providerId') is not None and settings.get('providerId') != provider:
         raise HostError('The selected API connection changed. Save settings and try again.')
     if "enabled" in settings and type(settings["enabled"]) is not bool:
@@ -466,6 +489,7 @@ def validate_request(value):
             raise HostError('Invalid API model identifier.')
     try:
         api_reading_budget(settings, provider)
+        api_effort(settings, provider)
     except APIError as error:
         raise HostError(str(error)) from None
     settings["model"] = text(settings.get("model", ""), 120, "model")
@@ -1137,6 +1161,23 @@ class SessionStore:
             result = {"activeConversationId": active, "conversations": [
                 {"id": row['id'], "title": row['title'], "createdAt": row['created'], "updatedAt": row['updated'],
                  "current": row['id'] == active, "messageCount": row['count']} for row in rows[:limit]]}
+            # Return just the first visible match per conversation in this page.
+            # Browser-only aliases and notes are matched separately in the panel.
+            query = request.get("historyQuery")
+            if query:
+                query = query.lower()
+                for item in result["conversations"]:
+                    for message in db.execute(
+                            "SELECT role,text FROM messages WHERE scope=? AND conversation=? ORDER BY created DESC,seq DESC",
+                            (scope, item["id"])):
+                        body = message["text"]
+                        if message["role"] == "user":
+                            body = (compact_generated_display(body) or {}).get("text", body)
+                        offset = body.lower().find(query)
+                        if offset >= 0:
+                            start = max(0, offset - 36)
+                            item["matchSnippet"] = ("…" if start else "") + body[start:start + 200] + ("…" if start + 200 < len(body) else "")
+                            break
             if len(rows) > limit:
                 last = rows[limit - 1]
                 result['nextCursor'] = make_history_cursor('list', scope, [last['updated'], last['id']])
@@ -1759,6 +1800,10 @@ class NativeHost:
                     with self.store.lock(request):
                         self.store.reset(request)
                     self.emit(request["id"], "done", text="", reset=True)
+                elif request["op"] == "history-list" or request.get("localOnly"):
+                    # Reading the scoped, committed SQLite snapshot must not wait
+                    # on the model turn lock, synchronize, or select a thread.
+                    self.history(request)
                 elif request["op"].startswith("history-"):
                     try:
                         with self.store.lock(request):
@@ -1788,12 +1833,14 @@ class NativeHost:
                 start_rejected = (request['op'] == 'ask' and not self.active_turn
                                   and isinstance(error, AppServerRPCError)
                                   and error.method == 'turn/start' and error.code in (-32600, -32602))
-                rejected = route_rejected or source_rejected or isinstance(error, AccessModeUnavailable) or start_rejected
+                rejected = (route_rejected or source_rejected or start_rejected
+                            or isinstance(error, (AccessModeUnavailable, APIPreflightError)))
                 self._source_rejected(request, confirmed=rejected)
                 self.emit(request["id"], "error", message=safe_error(error),
                           **({'conversationId': self.active_thread} if start_rejected and self.active_thread else {}),
                           **({'errorCode': 'desktop_unavailable', 'conversationId': error.thread_id} if route_rejected else {}),
                           **({'errorCode': 'source_unavailable'} if source_rejected else {}),
+                          **({'errorCode': 'auth_required'} if isinstance(error, AntigravityPreflightError) and error.auth_required else {}),
                           **({'notAccepted': True} if rejected else {}))
             finally:
                 # Pre-dispatch validation/cancellation can release only a
@@ -1909,6 +1956,8 @@ class NativeHost:
     def history(self, request):
         if request['op'] == 'history-list':
             result = self.store.list(request)
+        elif request.get('localOnly'):
+            result = self.store.page(request, request['conversationId'])
         else:
             identifier = request.get('conversationId')
             conversation = self.store.conversation(request, identifier)

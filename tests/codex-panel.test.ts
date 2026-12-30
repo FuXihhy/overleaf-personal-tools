@@ -5,6 +5,7 @@ import { renderAssistantMessage, safeMathSvg } from '../src/codex/message-render
 import * as messageRenderer from '../src/codex/message-renderer';
 import { readRenderedSelection } from '../src/codex/clipboard';
 import type { QueuedPrompt } from '../src/codex/prompt-queue';
+import type { CodexSettings } from '../src/codex/types';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 async function selectAnswerRange(range?: Range) {
@@ -303,17 +304,30 @@ describe('Codex Assistant in the Overleaf rail', () => {
   it('queues a follow-up without stopping or replacing the current answer and retains a new draft',async()=>{
     let accept!:()=>void;const queue=vi.fn(()=>new Promise<void>(resolve=>{accept=resolve;})),cancel=vi.fn();remount({onQueue:queue,onCancel:cancel});nativeRail();await flush();panel.open();panel.appendMessage('assistant','Existing streamed answer');panel.setBusy(true);panel.setSelection(selection);
     const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!;input.value='Follow-up';input.dispatchEvent(new Event('input'));
-    const submit=document.querySelector<HTMLButtonElement>('[aria-label="Send"]')!;expect(submit.type).toBe('submit');expect(submit.hidden).toBe(false);submit.click();submit.click();input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));expect(queue).toHaveBeenCalledExactlyOnceWith('Follow-up',selection,undefined);expect(input.value).toBe('Follow-up');
+    const submit=document.querySelector<HTMLButtonElement>('[aria-label="Queue"]')!;expect(submit.type).toBe('submit');expect(submit.hidden).toBe(false);submit.click();submit.click();input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));expect(queue).toHaveBeenCalledExactlyOnceWith('Follow-up',selection,undefined);expect(input.value).toBe('Follow-up');
     expect(document.querySelector('.opt-codex-followup-actions')).toBeNull();
     expect(document.querySelector<HTMLButtonElement>('[aria-label="Stop generating"]')!.disabled).toBe(false);input.value='Another draft';accept();await flush();
     expect(input.value).toBe('Another draft');expect(cancel).not.toHaveBeenCalled();expect(document.querySelector('.opt-codex-message-body')!.textContent).toContain('Existing streamed answer');
+  });
+  it('separates an interrupted enqueue and its source from the next draft',async()=>{
+    let reject!:(e:Error)=>void;
+    const queue=vi.fn(()=>new Promise<void>((_,fail)=>{reject=fail;}));
+    remount({onQueue:queue});nativeRail();await flush();panel.open();panel.setBusy(true);panel.setSelection(selection);
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;
+    input.value='Original';input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    input.value='New';reject(new Error('Storage unavailable'));await flush();
+    expect(input.value).toBe('New');
+    expect(document.querySelector<HTMLElement>('.opt-codex-selection')!.hidden).toBe(true);
+    document.querySelector<HTMLButtonElement>('.opt-codex-recovery .opt-codex-sync-now')!.click();
+    expect(input.value).toBe('Original');expect(document.querySelector<HTMLElement>('.opt-codex-selection')!.hidden).toBe(false);
+    expect(queue).toHaveBeenCalledOnce();
   });
   it('keeps a failed enqueue draft and selected passage, and enables steering only with capability',async()=>{
     settings.busyMessageBehavior='steer';const queue=vi.fn(async()=>{throw new Error('Storage unavailable');}),steer=vi.fn(async()=>{});remount({onQueue:queue,onSteer:steer});nativeRail();await flush();panel.open();panel.setBusy(true);panel.setSelection(selection);
     const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!;input.value='Question';input.dispatchEvent(new Event('input'));
     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();expect(input.value).toBe('Question');expect(document.querySelector<HTMLElement>('.opt-codex-selection')!.hidden).toBe(false);
     expect(queue).toHaveBeenCalledExactlyOnceWith('Question',selection,undefined);expect(steer).not.toHaveBeenCalled();
-    panel.setSteering(true);document.querySelector<HTMLButtonElement>('[aria-label="Send"]')!.click();await flush();expect(steer).toHaveBeenCalledExactlyOnceWith('Question',selection,undefined);expect(input.value).toBe('');
+    panel.setSteering(true);document.querySelector<HTMLButtonElement>('[aria-label="Steer now"]')!.click();await flush();expect(steer).toHaveBeenCalledExactlyOnceWith('Question',selection,undefined);expect(input.value).toBe('');
   });
   it('uses the saved preference for Enter and leaves IME confirmation and Shift+Enter unsent',async()=>{
     const queue=vi.fn(async()=>{}),steer=vi.fn(async()=>{});remount({onQueue:queue,onSteer:steer});nativeRail();await flush();panel.open();panel.setBusy(true);panel.setSteering(true);
@@ -325,7 +339,7 @@ describe('Codex Assistant in the Overleaf rail', () => {
   });
   it('queues instead of steering for remote activity and API connections, and blocks unknown sync',async()=>{
     settings.busyMessageBehavior='steer';const queue=vi.fn(async()=>{}),steer=vi.fn(async()=>{});remount({onQueue:queue,onSteer:steer});nativeRail();await flush();panel.open();panel.setRemoteState('active');panel.setSteering(true);
-    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!;input.value='Remote follow-up';input.dispatchEvent(new Event('input'));document.querySelector<HTMLButtonElement>('[aria-label="Send"]')!.click();await flush();
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!;input.value='Remote follow-up';input.dispatchEvent(new Event('input'));document.querySelector<HTMLButtonElement>('[aria-label="Queue"]')!.click();await flush();
     expect(queue).toHaveBeenCalledWith('Remote follow-up',undefined,undefined);expect(steer).not.toHaveBeenCalled();
     panel.setRemoteState('idle');panel.setBusy(true);settings.providerId='custom-api';panel.update();input.value='API follow-up';input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();expect(queue).toHaveBeenCalledWith('API follow-up',undefined,undefined);expect(steer).not.toHaveBeenCalled();
     panel.setBusy(false);panel.setRemoteState('unknown');input.value='Keep this draft';input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();expect(queue).toHaveBeenCalledTimes(2);expect(input.value).toBe('Keep this draft');
@@ -620,6 +634,178 @@ describe('Codex Assistant in the Overleaf rail', () => {
     spy.mock.calls.at(-1)![2]!.onLayout!(()=>{height+=70;visibleTop+=70;});
     expect(top).toBe(520);
     expect(document.querySelector<HTMLButtonElement>('.opt-codex-latest')!.hidden).toBe(false);
+  });
+
+  it('isolates drafts and both references by source and conversation while preserving in-progress first turns',async()=>{
+    nativeRail(); await flush(); panel.open();
+    const field=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;
+    panel.setSelection(selection); panel.setConversation('A');
+    panel.setMessages([{role:'assistant',text:'Saved reply',messageId:'answer-1'}]);
+    await selectAnswerRange(contentsRange(document.querySelector('[data-role=assistant] p')!));
+    document.querySelector<HTMLButtonElement>('.opt-codex-quote-selected')!.click();
+    field.value='Draft A';field.dispatchEvent(new Event('input'));
+    panel.setConversation('B');panel.setMessages([]);
+    expect(field.value).toBe('');expect(document.querySelectorAll('.opt-codex-selection:not([hidden])')).toHaveLength(0);
+    field.value='Draft B';field.dispatchEvent(new Event('input'));
+    settings.providerId='other';panel.setConversation(undefined);panel.setConversation('A');
+    expect(field.value).toBe('');
+    settings.providerId=undefined;panel.setConversation(undefined);panel.setConversation('A');
+    expect(field.value).toBe('Draft A');expect(document.querySelectorAll('.opt-codex-selection:not([hidden])')).toHaveLength(2);
+    field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('Draft A',selection,{text:'Saved reply',messageId:'answer-1'});
+    panel.setConversation('B');expect(field.value).toBe('Draft B');
+    panel.setConversation();field.value='Follow-up';field.dispatchEvent(new Event('input'));
+    panel.setConversation('C',undefined,true);expect(field.value).toBe('Follow-up');
+    panel.setConversation('A');expect(field.value).toBe('');
+    panel.setConversation('C');expect(field.value).toBe('Follow-up');
+  });
+
+  it('edits in place, preserves composer and supports escape, retry and save during generation',async()=>{
+    const editing=vi.fn(()=>true),save=vi.fn().mockRejectedValueOnce(new Error('Save failed')).mockResolvedValue(undefined);
+    remount({onQueueEditing:editing,onEditQueued:save});nativeRail();await flush();panel.open();
+    const prompt={question:'First in line',selection,files:[],note:'',settings:{enabled:true,model:'',effort:'',instructions:'',contextMode:'selection' as const}};
+    panel.setQueue([{id:'one',state:'queued',prompt}]);panel.setBusy(true);
+    const field=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;field.value='Independent draft';panel.setSelection(selection);
+    const edit=()=>document.querySelector<HTMLButtonElement>('.opt-codex-queued-controls button')!.click();
+    const editor=()=>document.querySelector<HTMLTextAreaElement>('.opt-codex-queue-question')!;
+    const commit=()=>document.querySelector<HTMLButtonElement>('.opt-codex-queued-controls button:last-child')!.click();
+    edit();expect(editor().value).toBe('First in line');
+    editor().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));expect(editor()).toBeNull();
+    expect(save).not.toHaveBeenCalled();edit();
+    editor().value='Amended';editor().dispatchEvent(new Event('input'));panel.setBusy(false);
+    commit();await flush();expect(editor().value).toBe('Amended');
+    commit();await flush();expect(editor()).toBeNull();
+    expect(editing.mock.calls).toEqual([['one'],[],['one'],[]]);expect(save).toHaveBeenLastCalledWith('one','Amended');
+    expect(field.value).toBe('Independent draft');expect(document.querySelector('.opt-codex-selection-source')!.textContent).toBe(selection.text);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('searches local aliases, notes and message matches and previews a different thread while streaming',async()=>{
+    const select=vi.fn(),read=vi.fn(async()=>({messages:[{role:'assistant' as const,text:'Read-only answer'}]}));
+    const metadata={read:async()=>new Map([['a',{title:'Renamed'},],['b',{note:'Useful note'}]]),write:vi.fn(),subscribe:()=>()=>{}};
+    remount({onListConversations:async(_cursor,query)=>({conversations:[
+      {id:'a',title:'A',updatedAt:1,current:true},{id:'b',title:'B',updatedAt:2},
+      {id:'c',title:'C',updatedAt:3,...(query==='text'?{matchSnippet:'Matching text'}:{})}
+    ]}),getConversationMetadata:()=>metadata,onReadConversation:read,onSelectConversation:select});
+    nativeRail();await flush();panel.open();panel.setConversation('a');panel.appendMessage('assistant','Generating');panel.setBusy(true);
+    const open=document.querySelector<HTMLButtonElement>('[aria-label="Conversation history"]')!;
+    expect(open.disabled).toBe(false);open.click();await flush();
+    expect(document.querySelector('.opt-codex-history-actions')).toBeNull();
+    const search=document.querySelector<HTMLInputElement>('.opt-codex-history-search')!;
+    for(const [query,title] of [['NAME','Renamed'],['note','B'],['text','C']]){
+      search.value=query;search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));await flush();
+      expect(document.querySelectorAll('.opt-codex-conversation')).toHaveLength(1);
+      expect(document.querySelector('.opt-codex-conversation-title')!.textContent).toBe(title);
+    }
+    expect(document.querySelector('.opt-codex-history-match')!.textContent).toBe('Matching text');
+    document.querySelector<HTMLButtonElement>('.opt-codex-conversation-select')!.click();await flush();
+    expect(read).toHaveBeenCalledWith('c',undefined);expect(select).not.toHaveBeenCalled();
+    expect(document.querySelector('.opt-codex-history-preview')!.textContent).toContain('Read-only answer');
+    panel.setAssistantText('Finished');panel.setBusy(false);
+    expect(document.querySelector('.opt-codex-history-preview')!.textContent).toContain('Read-only answer');
+    document.querySelector<HTMLButtonElement>('.opt-codex-history-preview button')!.click();
+    expect(search.value).toBe('text');
+    document.querySelector<HTMLButtonElement>('[aria-label="Back to conversation"]')!.click();
+    expect(document.querySelector('.opt-codex-message-body')!.textContent).toBe('Finished');
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  async function chooseHistoryHit(query = 'needle') {
+    document.querySelector<HTMLButtonElement>('[aria-label="Conversation history"]')!.click(); await flush();
+    const search = document.querySelector<HTMLInputElement>('.opt-codex-history-search')!;
+    search.value = query; search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); await flush();
+    expect(document.querySelector('.opt-codex-history-match mark')!.textContent?.toLowerCase()).toBe(query.toLowerCase());
+    document.querySelector<HTMLButtonElement>('.opt-codex-conversation-select')!.click(); await flush();
+  }
+
+  function resultList(current = false) {
+    return async (_cursor?: string, query?: string) => ({ conversations: [
+      { id: 'result', title: 'Derivation', updatedAt: 1, current, matchSnippet: query ? '…my Needle here…' : undefined }
+    ] });
+  }
+
+  it('loads pages up to a body hit, expands a long question and stops following the end', async () => {
+    const select = vi.fn(async () => {
+      panel.setMessages([{ role: 'assistant', text: 'Recent' }]); panel.setHistoryPaging({ hasOlder: true });
+    });
+    const load = vi.fn(async () => {
+      const hit = load.mock.calls.length === 2;
+      panel.prependMessages([{ role: 'user', text: hit ? 'x'.repeat(300) + 'my Needle here' : 'Older' }]);
+    });
+    remount({ onListConversations: resultList(), onSelectConversation: select, onLoadOlderMessages: load });
+    nativeRail(); await flush(); panel.open();
+    await chooseHistoryHit();
+    expect(select).toHaveBeenCalledExactlyOnceWith('result');
+    expect(load.mock.calls).toEqual([['search'], ['search']]);
+    const body = document.querySelector<HTMLElement>('.opt-codex-history-hit')!;
+    expect(body.dataset.expanded).toBe('true');
+    expect(body.textContent).toContain('Needle');
+    expect(document.querySelector<HTMLButtonElement>('.opt-codex-latest')!.hidden).toBe(false);
+    expect(document.getSelection()?.toString()).toBe('');
+    panel.setMessages([{role: 'assistant', text:'Changed'}]);
+    expect(body.classList.contains('opt-codex-history-hit')).toBe(false);
+  });
+
+  it('uses the newest matching answer and highlights the paragraph without altering Markdown', async () => {
+    settings.providerId = 'external';
+    const load = vi.fn();
+    remount({ onListConversations: resultList(true), onLoadOlderMessages: load, onSelectConversation: async () => {
+      panel.setMessages([{role:'user', text:'needle'}, {role:'assistant', text:'First.\n\nThe **Needle** here.'}]);
+      panel.setHistoryPaging({hasOlder:true});
+    }});
+    nativeRail(); await flush(); panel.open();
+    await chooseHistoryHit('NEEDLE');
+    expect(load).not.toHaveBeenCalled();
+    expect(document.querySelector('p.opt-codex-history-hit strong')!.textContent).toBe('Needle');
+    expect(document.querySelector('.opt-codex-message-body mark')).toBeNull();
+  });
+
+  it('uses local read-only pagination when the current conversation is still generating', async () => {
+    const select = vi.fn(), read = vi.fn(async (_id: string, cursor?: string) => cursor
+      ? {messages: [{role:'assistant' as const, text:'My Needle here.'}]}
+      : {messages: [{role:'user' as const, text:'Recent'}], nextCursor:'older'});
+    remount({ onListConversations: resultList(true), onSelectConversation:select, onReadConversation: read });
+    nativeRail(); await flush(); panel.open(); panel.appendMessage('assistant','Still working'); panel.setBusy(true);
+    await chooseHistoryHit();
+    expect(select).not.toHaveBeenCalled();
+    expect(read.mock.calls).toEqual([['result',undefined],['result','older']]);
+    expect(document.querySelector('.opt-codex-history-preview .opt-codex-history-hit')!.textContent).toBe('My Needle here.');
+    expect(document.querySelector('.opt-codex-messages .opt-codex-message-body')!.textContent).toBe('Still working');
+    document.querySelector<HTMLButtonElement>('.opt-codex-history-preview button')!.click();
+    expect(document.querySelector('.opt-codex-history-hit')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('.opt-codex-history-search')!.value).toBe('needle');
+  });
+
+  it('abandons a pending search jump when the reader scrolls away', async () => {
+    let finish!: () => void;
+    const load = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    remount({onListConversations:resultList(), onSelectConversation:async () => {
+      panel.setMessages([{role:'assistant',text:'Recent'}]); panel.setHistoryPaging({hasOlder:true});
+    }, onLoadOlderMessages:load});
+    nativeRail(); await flush(); panel.open();
+    await chooseHistoryHit();
+    document.querySelector('.opt-codex-messages')!.dispatchEvent(new WheelEvent('wheel',{deltaY:-10}));
+    panel.prependMessages([{role:'user', text:'Needle'}]);
+    finish(); await flush();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.opt-codex-history-hit')).toBeNull();
+    expect(document.querySelector<HTMLButtonElement>('[aria-label="Conversation history"]')!.disabled).toBe(false);
+  });
+
+  it('explains stale hits and bounds automatic reads when history changes during search', async () => {
+    const load = vi.fn(async () => { panel.prependMessages([{role:'user', text:'Older'}]); });
+    remount({ onListConversations:resultList(), onSelectConversation:async () => {
+      panel.setMessages([{role:'assistant',text:'Updated'}]); panel.setHistoryPaging({hasOlder:true});
+    }, onLoadOlderMessages:load });
+    nativeRail(); await flush(); panel.open();
+    await chooseHistoryHit();
+    expect(load).toHaveBeenCalledTimes(10);
+    expect(document.querySelector('.opt-codex-source-notice')!.textContent).toContain('Load earlier');
+    expect(document.querySelector('.opt-codex-history-hit')).toBeNull();
+    load.mockImplementationOnce(async () => { panel.prependMessages([{role:'assistant', text:'Finally a Needle'}]); });
+    document.querySelector<HTMLButtonElement>('.opt-codex-earlier button')!.click(); await flush();
+    expect(document.querySelector('.opt-codex-history-hit')!.textContent).toContain('Needle');
+    expect(document.querySelector<HTMLElement>('.opt-codex-source-notice')!.hidden).toBe(true);
   });
 
   it('opens project conversation history in the same panel with native-sized rows and clock tooltip', async () => {
@@ -978,6 +1164,70 @@ describe('Codex Assistant in the Overleaf rail', () => {
     panel.close(); panel.close(); expect(visibility.mock.calls).toEqual([[true], [false]]); expect(panel.isOpen()).toBe(false);
   });
 
+  it('restores the exact effort on a round trip and preserves full model names in the quick menu and tooltip',async()=>{
+    const data={settings:{enabled:true,model:'a',effort:'high',instructions:'',contextMode:'project'} as CodexSettings,
+      models:[{id:'a',displayName:'A long shared model prefix · Model A',efforts:['high']},
+        {id:'b',displayName:'A long shared model prefix · Model B',efforts:['low']}]};
+    remount({getComposerState:()=>data,onSaveComposer:async(_previous,next)=>{data.settings=next;}});
+    nativeRail();await flush();panel.open();
+    const model=document.querySelector<HTMLSelectElement>('#opt-quick-model')!;
+    const label=document.querySelector<HTMLElement>('.opt-codex-model-name')!;
+    const notice=document.querySelector<HTMLElement>('.opt-codex-effort-note')!;
+    model.value='b';model.dispatchEvent(new Event('change'));await flush();
+    expect(notice.textContent).toContain('Previous level unavailable');
+    expect(label.textContent).toBe(data.models[1].displayName);
+    expect(model.dataset.tooltip).toContain(data.models[1].displayName);
+    model.value='a';model.dispatchEvent(new Event('change'));await flush();
+    expect(data.settings).toMatchObject({model:'a',effort:'high'});
+    expect(notice.textContent).toBe('');
+    expect(label.textContent).toBe(data.models[0].displayName);
+    expect(model.selectedOptions[0].text).toBe(data.models[0].displayName);
+  });
+
+  it('gives brief sync feedback even when no files changed',async()=>{
+    let done!:(value:string)=>void;
+    const state={settings:{enabled:true,model:'',effort:'',instructions:'',contextMode:'project' as const},
+      snapshot:{count:4,mode:'on-demand' as const,syncedAt:100}};
+    settings.contextMode='project';
+    remount({getComposerState:()=>state,onSyncProjectCache:()=>new Promise<string>(resolve=>{done=resolve;})});
+    nativeRail();await flush();panel.open();
+    const badge=document.querySelector<HTMLButtonElement>('.opt-codex-cache-summary')!;
+    vi.useFakeTimers();badge.click();
+    expect(badge.dataset.sync).toBe('busy');expect(badge.getAttribute('aria-busy')).toBe('true');
+    done('4 files unchanged');await vi.advanceTimersByTimeAsync(10);
+    expect(badge.dataset.sync).toBe('done');expect(badge.textContent).toBe('Synced');
+    expect(badge.dataset.tooltip).toContain('unchanged');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(badge.dataset.sync).toBe('');expect(badge.textContent).toBe('4 files');
+    vi.useRealTimers();
+  });
+  it('offers compact model controls and retries the cache instead of checking login',async()=>{
+    const onReconnect=vi.fn(),sync=vi.fn(async()=>{panel.setCacheNotice(null);return 'synced';});
+    const data={settings:{enabled:true,model:'a',effort:'high',instructions:'',contextMode:'project' as const},
+      models:[{id:'a',displayName:'A',efforts:['high']},{id:'b',displayName:'B',efforts:['low']}]};
+    const save=vi.fn(async(_previous,next)=>{data.settings=next;});
+    settings.contextMode='project';
+    remount({onReconnect,onSyncProjectCache:sync,getComposerState:()=>data,onSaveComposer:save});
+    nativeRail();await flush();panel.open();
+    const model=document.querySelector<HTMLSelectElement>('#opt-quick-model')!;
+    const access=document.querySelector<HTMLSelectElement>('#opt-quick-access')!;
+    const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-input')!;
+    input.value='draft';input.dispatchEvent(new Event('input'));
+    expect(model.value).toBe('a');
+    model.value='b';model.dispatchEvent(new Event('change'));await flush();
+    expect(save).toHaveBeenCalledOnce();expect(data.settings.model).toBe('b');expect(data.settings.effort).toBe('');
+    access.value='full';access.dispatchEvent(new Event('change'));await flush();
+    expect(save).toHaveBeenCalledOnce();expect(access.value).toBe('project');
+    panel.setCacheNotice('error');
+    document.querySelector<HTMLButtonElement>('.opt-codex-connection')!.click();await flush();
+    expect(onReconnect).not.toHaveBeenCalled();expect(sync).toHaveBeenCalledOnce();
+    expect(input.value).toBe('draft');
+    panel.setCacheNotice('stale');
+    document.querySelector<HTMLButtonElement>('.opt-codex-sync-now')!.click();await flush();
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(document.querySelector<HTMLElement>('.opt-codex-cache-notice')!.hidden).toBe(true);
+  });
+
   it('keeps manual cache-sync guidance separate from transient progress and follows the interface language', async () => {
     nativeRail(); await flush(); panel.open();
     const notice=document.querySelector<HTMLElement>('.opt-codex-cache-notice')!;
@@ -995,7 +1245,7 @@ describe('Codex Assistant in the Overleaf rail', () => {
     expect(notice.textContent).toContain('项目缓存可能尚未同步');
     panel.setCacheNotice('error');
     expect(notice.textContent).toContain('项目缓存读取或恢复失败');
-    expect(notice.textContent).toContain('Settings → Extension → Codex Assistant → Sync project cache');
+    expect(notice.textContent).toContain('设置 → 扩展 → Codex Assistant → 同步项目缓存');
     panel.setCacheNotice(null);expect(notice.hidden).toBe(true);expect(notice.textContent).toBe('');
   });
 
@@ -1153,11 +1403,18 @@ describe('Codex Assistant in the Overleaf rail', () => {
     const input = document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!; input.value = 'Original question'; input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     const card = document.querySelector<HTMLElement>('.opt-codex-answer-quote')!; expect(card.hidden).toBe(true);
     input.value = 'New draft'; reject(new Error('Connection unavailable')); await flush();
-    expect(input.value).toBe('New draft'); expect(card.hidden).toBe(false); expect(card.querySelector('.opt-codex-selection-source')!.textContent).toBe('Quoted answer');
-    expect(document.querySelector('.opt-codex-selection:not(.opt-codex-answer-quote) .opt-codex-selection-source')!.textContent).toBe(selection.text);
+    expect(input.value).toBe('New draft'); expect(card.hidden).toBe(true);
+    expect(document.querySelector<HTMLElement>('.opt-codex-selection:not(.opt-codex-answer-quote)')!.hidden).toBe(true);
+    const restore=document.querySelector<HTMLButtonElement>('.opt-codex-recovery .opt-codex-sync-now')!;
+    expect(restore.textContent).toBe('Swap drafts');restore.click();expect(input.value).toBe('Original question');
+    expect(card.hidden).toBe(false);restore.click();expect(input.value).toBe('New draft');expect(card.hidden).toBe(true);
     expect(document.querySelector('.opt-codex-status')!.textContent).toBe('Connection unavailable');
     send.mockResolvedValue(undefined); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await flush();
-    expect(send).toHaveBeenLastCalledWith('New draft', selection, { text: 'Quoted answer' });
+    expect(send).toHaveBeenLastCalledWith('New draft',undefined);
+    expect(restore.textContent).toBe('Restore draft');restore.click();
+    expect(input.value).toBe('Original question');expect(send).toHaveBeenCalledTimes(2);
+    input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
+    expect(send).toHaveBeenLastCalledWith('Original question', selection, { text:'Quoted answer' });
   });
 
   it('does not overwrite a newer answer quote when an older send fails', async () => {
@@ -1168,7 +1425,8 @@ describe('Codex Assistant in the Overleaf rail', () => {
     const input = document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!; input.value = 'Question'; input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await selectAnswerRange(contentsRange(paragraphs[1])); document.querySelector<HTMLButtonElement>('.opt-codex-quote-selected')!.click();
     reject(new Error('Disconnected')); await flush();
-    expect(input.value).toBe('Question'); expect(document.querySelector('.opt-codex-answer-quote .opt-codex-selection-source')!.textContent).toBe('Second answer');
+    expect(input.value).toBe('');expect(document.querySelector('.opt-codex-recovery')!.textContent).toContain('Question');
+    expect(document.querySelector('.opt-codex-answer-quote .opt-codex-selection-source')!.textContent).toBe('Second answer');
   });
 
   it('renders and syncs history answer cards independently of manuscript references', async () => {

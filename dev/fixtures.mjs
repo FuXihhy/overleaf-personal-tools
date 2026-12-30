@@ -13,8 +13,11 @@ A standard wrapper: $\ensuremath{\operatorname{Spec}(R)} + \bR$.
 A source-order check: $\choice$.
 Competing native output probe: $\fixtureNativeOnly$.
 Unknown input probe: $\fixtureBothFail$.
+Labelled equality: $\mathcal R_N(z)\xlongequal{def}~:\prod_{i=1}^N(D+J_i(z))$.
+Operator arguments: $\Tr' + \Tr{}' + \det[A]'$.
 \end{document}`,
   'macros.sty': String.raw`\newcommand{\RR}{\ensuremath{\mathbb{R}}}
+\RequirePackage{extarrows}
 \newcommand{\cN}{\mathcal{N}}
 \newcommand{\vect}[1]{\mathbf{#1}}
 \newcommand{\bR}{\ensuremath{\mathbb{R}}}

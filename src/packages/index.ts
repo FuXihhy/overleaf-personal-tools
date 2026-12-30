@@ -1,4 +1,5 @@
 import type { CommandEntry, Diagnostic, ProjectIndex } from '../core/types';
+import { extensibleRelations } from './extensible';
 
 /** A deliberately finite catalog: these are editor hints, not a TeX package loader. */
 interface PackageCommand {
@@ -41,7 +42,7 @@ const physics: PackageCommand[] = [
   command('admat', ['a,b,c'], '反对角矩阵'),
   command('flatfrac', ['a', 'b'], '行内斜线分式'),
   command('qq', ['text'], '带间距的公式内文本'),
-  ...['tr', 'Tr', 'rank', 'Res', 'pv', 'PV', 'Re', 'Im'].map(name => command(name, [], 'physics 运算符')),
+  ...['tr', 'Tr', 'det', 'Pr', 'rank', 'Res', 'pv', 'PV', 'Re', 'Im'].map(name => command(name, [], 'physics 运算符')),
   ...['qif', 'qthen', 'qelse', 'qotherwise', 'qgiven', 'qsince', 'qfor', 'qall', 'qand', 'qor', 'qc', 'qcc'].map(name => command(name, [], 'physics 公式内文本')),
 ];
 
@@ -86,8 +87,14 @@ const mathtools: PackageCommand[] = [
 
 const fontCommands = [command('mathbb', ['R'], 'AMS 黑板粗体'), command('mathfrak', ['g'], 'Fraktur 字体')];
 
+function relationHints(symbols: Record<string, string>): PackageCommand[] {
+  return Object.entries(symbols).map(([name, symbol]) => command(name, ['above'], symbol, 'below'));
+}
+
 export const PACKAGE_CATALOG: Readonly<Record<string, readonly PackageCommand[]>> = {
   physics, amsmath: ams, amssymb: fontCommands, amsfonts: fontCommands, mathtools,
+  extarrows: relationHints(extensibleRelations.extarrows),
+  extpfeil: relationHints(extensibleRelations.extpfeil),
   bm: [command('bm', ['symbol'], '预览按 boldsymbol 渲染；复杂字体细节以 PDF 为准')],
   cancel: ['cancel', 'bcancel', 'xcancel'].map(name => command(name, ['expression'], '删除线')),
   braket: ['bra', 'ket', 'braket', 'Bra', 'Ket', 'Braket', 'set', 'Set'].map(name => command(name, ['expression'], 'braket 宏包定界符')),

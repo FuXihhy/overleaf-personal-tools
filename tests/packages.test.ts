@@ -8,6 +8,17 @@ function project(packages: string[]): ProjectIndex {
 }
 
 describe('package completion catalog', () => {
+  it('offers labeled relations only from declared packages and leaves the lower label optional', () => {
+    const find = (names: string[]) => enrichIndex(project(names)).commands.find(c => c.name === 'xlongequal');
+    expect(find(['mathtools'])).toBeUndefined();
+    for (const pkg of ['extarrows', 'extpfeil']) {
+      const entry = find([pkg])!;
+      expect(entry.source).toBe('package:' + pkg);
+      expect(entry.signature).toBe('\\xlongequal[below]{above}');
+      expect(expandSnippet(entry.snippet!).text).toBe('\\xlongequal{above}');
+    }
+  });
+
   it('adds physics hints only for a project that uses the package', () => {
     expect(enrichIndex(project([])).commands.some(command => command.name === 'dv')).toBe(false);
     const result = enrichIndex(project(['physics']));

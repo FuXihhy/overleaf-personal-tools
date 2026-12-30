@@ -52,6 +52,17 @@ describe('independent preview source selection', () => {
     expect(applyPreviewSources(repeated, { previewSources: preferences(repeated, ['package:physics']) }).macros.find(macro => macro.name === 'choice')?.body).toBe('B');
   });
 
+  it('distinguishes explicit priority matching discovery order from interleaved declarations', async () => {
+    const index = await fixture({ 'main.tex': String.raw`\def\choice{A}\input{part}\def\choice{C}`, 'part.tex': String.raw`\def\choice{B}` });
+    const previewSources=preferences(index);
+    const manual=applyPreviewSources(index,{previewSources,previewOrder:'manual'});
+    expect(manual.previewSourceOrder).toEqual(['file:main.tex','file:part.tex']);
+    expect(manual.macros[0].body).toBe('B');
+    expect(applyPreviewSources(index,{previewSources,previewOrder:'document'}).macros[0].body).toBe('C');
+    expect(applyPreviewSources(index,{previewSources:previewSources.reverse(),previewOrder:'document'}).previewSourceOrder).toBeUndefined();
+    expect(index.macros[0].body).toBe('C');
+  });
+
   it('restores shadowed definitions when a later file is disabled or reordered', async () => {
     const index = await fixture({ 'main.tex': String.raw`\input{first}\input{second}`, 'first.tex': String.raw`\def\choice{A}`, 'second.tex': String.raw`\def\choice{B}` });
     expect(applyPreviewSources(index, { previewSources: preferences(index, ['file:second.tex']) }).macros[0].body).toBe('A');

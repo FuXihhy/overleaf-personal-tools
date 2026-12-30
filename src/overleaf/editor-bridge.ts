@@ -28,6 +28,9 @@ let nativeSourceGeneration = 0;
 let contextTransition: { path: string; fileId: string; view: any; doc: any; expires: number } | undefined;
 let contextTransitionTimer: ReturnType<typeof setTimeout> | undefined;
 const sessions = new WeakMap<object, { ranges: { from: number; to: number }[]; current: number }>();
+// Track the actual CM range, never its text or offsets. A later manual
+// selection of the same parameter is a legitimate quote.
+const snippetSelections = new WeakSet<object>();
 const geometryFrames = new WeakMap<object, { id: number }>();
 const geometryMeasureKeys = new WeakMap<object, object>();
 const viewIds = new WeakMap<object, number>();
@@ -194,7 +197,7 @@ function publishSelection(view: any, allowDOMSelection = false, clearEmpty = fal
   if (!Number.isSafeInteger(range.from) || !Number.isSafeInteger(range.to) || range.from < 0 || range.to < range.from || range.to > view.state.doc.length) {
     send({ type: 'selection', selection: null, name: path, error: 'selection-unavailable' }); return;
   }
-  if (range.empty) {
+  if (range.empty || snippetSelections.has(range)) {
     send({ type: 'selection', selection: null, name: path, ...(clearEmpty && !assistantOwnsInteraction() ? { clear: true } : {}) }); return;
   }
   if (range.to - range.from > 64_000) { send({ type: 'selection', selection: null, error: 'selection-too-large' }); return; }
@@ -500,6 +503,12 @@ function publishFormula(view: any) {
   publishResolvedFormula(settings.preview ? formulaAt(view) : null);
 }
 
+function snippetSelection(range: { from: number; to: number }) {
+  const selection = cm.EditorSelection.single(range.from, range.to);
+  snippetSelections.add(selection.main);
+  return selection;
+}
+
 function movePlaceholder(view: any, direction: number): boolean {
   const session = sessions.get(view);
   if (!session) return false;
@@ -509,7 +518,7 @@ function movePlaceholder(view: any, direction: number): boolean {
     return false;
   }
   const r = session.ranges[session.current];
-  view.dispatch({ selection: cm.EditorSelection.single(r.from, r.to), scrollIntoView: true });
+  view.dispatch({ selection: snippetSelection(r), scrollIntoView: true });
   return true;
 }
 
@@ -534,7 +543,7 @@ function completionSource(context: any) {
         const ranges = expanded.ranges.map(r => ({ from: from + r.from, to: from + r.to }));
         const first = ranges[0] || { from: from + expanded.text.length, to: from + expanded.text.length };
         sessions.delete(view);
-        view.dispatch({ changes: { from, to, insert: expanded.text }, selection: cm.EditorSelection.single(first.from, first.to), userEvent: 'input.complete' });
+        view.dispatch({ changes: { from, to, insert: expanded.text }, selection: snippetSelection(first), userEvent: 'input.complete' });
         if (ranges.length) {
           const end=from+expanded.text.length;
           ranges.push({from:end,to:end});
@@ -628,7 +637,9 @@ window.addEventListener('UNSTABLE_editor:extensions', ((event: CustomEvent) => {
         }
         if (session && update.selectionSet && !update.docChanged) {
           const cursor = update.state.selection.main;
-          if (!session.ranges.some(r => cursor.from >= r.from && cursor.to <= r.to)) sessions.delete(view);
+          const position = session.ranges.findIndex(r => cursor.from >= r.from && cursor.to <= r.to);
+          if (position < 0) sessions.delete(view);
+          else session.current = position;
         }
         if (update.docChanged) {
           const name = selectedFilename(), fileId = selectedDocumentId();

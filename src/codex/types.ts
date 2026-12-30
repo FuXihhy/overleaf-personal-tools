@@ -7,6 +7,8 @@ export interface CodexSettings {
   cacheMode?: 'normal' | 'on-demand' | 'persistent';
   providerId?: string;
   apiModel?: string;
+  /** Optional Chat Completions override. Codex and CLI variants have separate settings. */
+  apiEffort?: string;
   apiMaxReadRounds?: number;
   apiMaxToolCalls?: number;
   apiTimeoutSeconds?: number;
@@ -35,7 +37,7 @@ export interface CodexMessage {
   activityStatus?: CodexActivityStatus;
 }
 export interface CodexModel { id: string; displayName: string; efforts?: string[] }
-export interface CodexConversation { id: string; title: string; updatedAt: number; createdAt?: number; current?: boolean; messageCount?: number }
+export interface CodexConversation { id: string; title: string; updatedAt: number; createdAt?: number; current?: boolean; matchSnippet?: string; messageCount?: number }
 export interface CodexSourceManifestEntry { path: string; bytes: number; sha256: string }
 export interface CodexCacheInfo { folder: string | null; snapshotCount: number; totalBytes: number; lastSyncedAt: number; temporaryCount: number; persistentCount: number; legacyCount: number; pageCount: number; pinCount: number; cleanupPending: boolean; cacheRevision: string }
 export const CODEX_SOURCE_MAX_FILES = 2000;
@@ -57,6 +59,8 @@ export interface CodexRequest {
   conversationId?: string;
   cursor?: string;
   limit?: number;
+  historyQuery?: string;
+  localOnly?: true;
   expectedConversationId?: string | null;
   expectedSyncRevision?: string;
   expectedTurnId?: string;
@@ -124,6 +128,8 @@ export const API_BUDGET_LIMITS = {
   apiMaxToolCalls: { min: 1, max: 512, default: 128 },
   apiTimeoutSeconds: { min: 90, max: 580, default: 580 },
 } as const;
+export const ANTIGRAVITY_PROVIDER_ID = '00000000-0000-5000-8000-000000000a91';
+export const API_EFFORTS: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const CODEX_NATIVE_HOST = 'com.overleaf.personal_tools.codex';
 export const CODEX_PORT = 'opt:codex';
 const conversationId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(value);
@@ -141,15 +147,18 @@ export function sourcePath(value: unknown, empty = false): value is string {
 export function validateCodexSettings(value: unknown): CodexSettings {
   const s = record(value) ?? {};
   const budget: Partial<Pick<CodexSettings, keyof typeof API_BUDGET_LIMITS>> = {};
-  if (conversationId(s.providerId)) for (const key of Object.keys(API_BUDGET_LIMITS) as Array<keyof typeof API_BUDGET_LIMITS>) {
+  const antigravity = conversationId(s.providerId) && s.providerId.toLowerCase() === ANTIGRAVITY_PROVIDER_ID;
+  if (conversationId(s.providerId) && !antigravity) for (const key of Object.keys(API_BUDGET_LIMITS) as Array<keyof typeof API_BUDGET_LIMITS>) {
     const value = s[key], limits = API_BUDGET_LIMITS[key];
     if (typeof value === 'number' && Number.isInteger(value) && value >= limits.min && value <= limits.max) budget[key] = value;
   }
   return {
     ...(s.providerId === undefined && (s.accessMode === 'research' || s.accessMode === 'full') ? {accessMode: s.accessMode} : {}),
     ...(['normal','on-demand','persistent'].includes(String(s.cacheMode)) ? {cacheMode: (s.contextMode === 'selection' ? 'normal' : s.cacheMode === 'persistent' ? 'persistent' : 'on-demand') as CodexSettings['cacheMode']} : {}),
-    ...(conversationId(s.providerId) ? { providerId: s.providerId } : {}),
+    ...(conversationId(s.providerId) ? { providerId: antigravity ? ANTIGRAVITY_PROVIDER_ID : s.providerId } : {}),
     ...(conversationId(s.providerId) && typeof s.apiModel === 'string' && /^[A-Za-z0-9._:/@+\-]{1,128}$/.test(s.apiModel) ? { apiModel: s.apiModel } : {}),
+    ...(conversationId(s.providerId) && !antigravity && typeof s.apiEffort === 'string' && API_EFFORTS.includes(s.apiEffort)
+      ? {apiEffort:s.apiEffort} : {}),
     ...budget,
     enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
     model: typeof s.model === 'string' && /^[A-Za-z0-9._:/-]{0,120}$/.test(s.model) ? s.model : '',
@@ -177,11 +186,14 @@ export function codexQuotationBytes(selection?: CodexSelection, answerQuote?: Co
 }
 export function validCodexRequest(value: unknown): value is CodexRequest {
   const r = record(value);
-  if (!r || Object.keys(r).some(key => !['version','id','op','projectId','accountId','question','selection','answerQuote','files','settings','conversationId','cursor','limit','expectedConversationId','expectedSyncRevision','expectedTurnId','providerId','snapshotId','sourceManifest','rootPath','uploadId','path','offset','content','cacheMode','leaseToken','cacheRevision'].includes(key))
+  if (!r || Object.keys(r).some(key => !['version','id','op','projectId','accountId','question','selection','answerQuote','files','settings','conversationId','cursor','limit','historyQuery','localOnly','expectedConversationId','expectedSyncRevision','expectedTurnId','providerId','snapshotId','sourceManifest','rootPath','uploadId','path','offset','content','cacheMode','leaseToken','cacheRevision'].includes(key))
     || r.version !== 1 || typeof r.id !== 'string' || !/^[\w-]{1,100}$/.test(r.id)
     || !['provider-list','status','ask','steer','cancel','new-chat','history-list','history-read','history-select','source-begin','source-chunk','source-commit','source-check','source-cache-info','source-cache-clear','source-cache-open'].includes(String(r.op)) || typeof r.projectId !== 'string' || !/^[a-f\d]{24}$/i.test(r.projectId)
     || r.accountId !== undefined && (typeof r.accountId !== 'string' || !/^[a-f\d]{24}$/i.test(r.accountId))) return false;
   if (r.providerId !== undefined && !conversationId(r.providerId)) return false;
+  if ('historyQuery' in r && (r.op !== 'history-list' || typeof r.historyQuery !== 'string' || !r.historyQuery.trim() ||
+      r.historyQuery.length > 128 || /[\0\uD800-\uDFFF]/u.test(r.historyQuery))) return false;
+  if ('localOnly' in r && (r.op !== 'history-read' || !conversationId(r.conversationId) || r.localOnly !== true)) return false;
   if (String(r.op).startsWith('source-')) {
     const envelope = ['version','id','op','projectId','accountId'];
     if (r.op === 'source-cache-info' || r.op === 'source-cache-open') return Object.keys(r).every(key => envelope.includes(key));
@@ -210,7 +222,7 @@ export function validCodexRequest(value: unknown): value is CodexRequest {
       && !/[\0\uD800-\uDFFF]/u.test(r.content) && Number(r.offset) + new TextEncoder().encode(r.content).byteLength <= CODEX_SOURCE_MAX_FILE_BYTES;
   }
   if (String(r.op).startsWith('history-')) {
-    if (Object.keys(r).some(key => !['version','id','op','projectId','accountId','conversationId','cursor','limit','providerId'].includes(key))) return false;
+    if (Object.keys(r).some(key => !['version','id','op','projectId','accountId','conversationId','cursor','limit','providerId','historyQuery','localOnly'].includes(key))) return false;
     if (r.conversationId !== undefined && !conversationId(r.conversationId)) return false;
     if (r.cursor !== undefined && (typeof r.cursor !== 'string' || r.cursor.length > 4096 || !r.cursor.length)) return false;
     if (r.limit !== undefined && (!Number.isInteger(r.limit) || Number(r.limit) < 1 || Number(r.limit) > 50)) return false;
@@ -232,9 +244,12 @@ export function validCodexRequest(value: unknown): value is CodexRequest {
   // Leave room for a maximum escaped question inside one native history page.
   if (codexQuotationBytes(r.selection as CodexSelection | undefined, r.answerQuote as CodexAnswerQuote | undefined) > 560_000) return false;
   const settings = record(r.settings);
+  if ((conversationId(r.providerId) && r.providerId.toLowerCase() === ANTIGRAVITY_PROVIDER_ID
+    || conversationId(settings?.providerId) && settings.providerId.toLowerCase() === ANTIGRAVITY_PROVIDER_ID)
+    && (r.providerId !== ANTIGRAVITY_PROVIDER_ID || settings?.providerId !== r.providerId)) return false;
   if ((r.providerId !== undefined || settings?.providerId !== undefined) && settings?.accessMode !== undefined) return false;
-  if (Object.keys(API_BUDGET_LIMITS).some(key => record(r.settings)?.[key] !== undefined)
-    && (!conversationId(r.providerId) || record(r.settings)?.providerId !== r.providerId)) return false;
+  if ((settings?.apiEffort !== undefined || Object.keys(API_BUDGET_LIMITS).some(key => settings?.[key] !== undefined))
+    && (!conversationId(r.providerId) || settings?.providerId !== r.providerId)) return false;
   if (r.settings !== undefined) {
     // Compare values rather than key order when validating an untrusted request.
     const clean = validateCodexSettings(settings);
@@ -330,6 +345,10 @@ export function parseCodexEvent(value: unknown): CodexEvent | undefined {
       const entry: CodexConversation = { id: c.id, title: c.title, updatedAt: Number(c.updatedAt) };
       for (const key of ['createdAt', 'messageCount'] as const) if (c[key] !== undefined) { if (!Number.isSafeInteger(c[key]) || Number(c[key]) < 0) return; entry[key] = Number(c[key]); }
       if (c.current !== undefined) { if (typeof c.current !== 'boolean') return; entry.current = c.current; }
+      if (c.matchSnippet !== undefined) {
+        if (typeof c.matchSnippet !== 'string' || c.matchSnippet.length > 410) return;
+        entry.matchSnippet = c.matchSnippet;
+      }
       event.conversations.push(entry);
     }
   }
@@ -359,7 +378,7 @@ export function parseCodexEvent(value: unknown): CodexEvent | undefined {
     for (const value of r.profiles) {
       const p = record(value);
       if (!p || !conversationId(p.id) || typeof p.name !== 'string' || p.name.length > 100 || typeof p.baseUrl !== 'string' || p.baseUrl.length > 2048 || typeof p.model !== 'string' || p.model.length > 128 || typeof p.hasKey !== 'boolean') return;
-      event.profiles.push({id:p.id,name:p.name,baseUrl:p.baseUrl,model:p.model,hasKey:p.hasKey});
+      if (p.id.toLowerCase() !== ANTIGRAVITY_PROVIDER_ID) event.profiles.push({id:p.id,name:p.name,baseUrl:p.baseUrl,model:p.model,hasKey:p.hasKey});
     }
   }
   if (r.models !== undefined) {

@@ -40,7 +40,7 @@ class MacOSInstallationTests(unittest.TestCase):
         directory, manifest = self.install_api()
         self.assertFalse((self.home / '.codex').exists())
         self.assertFalse((directory / installer.READER_MARKER).exists())
-        for name in ('codex_host.py', 'desktop_ipc.py', 'desktop_state.py', 'api_provider.py',
+        for name in ('codex_host.py', 'desktop_ipc.py', 'desktop_state.py', 'api_provider.py', 'antigravity_cli.py',
                      'prompt_display.py', 'project_context.py', 'manuscript_mcp.py',
                      'context_transport.py', 'platform_utils.py', 'windows_desktop.py', 'cache_lifecycle.py'):
             with self.subTest(name=name):

@@ -78,6 +78,13 @@ export class CodexCacheFreshness {
     }
   }
 
+  reset(): void {
+    this.baseline.clear();
+    this.observed.clear();
+    this.syncedAt = undefined;
+    this.refresh();
+  }
+
   destroy(): void {
     this.retired = true;
     clearTimeout(this.timer); this.timer = undefined;

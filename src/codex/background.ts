@@ -37,7 +37,7 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
       if (ended || pending.has(raw.id)) return;
       if (raw.op === 'cancel') {
         let cancelledAsk = false;
-        for (const [id, entry] of pending) if (entry.checkingAccess) {
+        for (const [id, entry] of pending) if (entry.checkingAccess && entry.op !== 'status') {
           release(id);
           send({id,type:'error',notAccepted:true,message:'Cancelled before sending.'});
           if (entry.op === 'ask') cancelledAsk = true;
@@ -59,7 +59,11 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
           } else { send({ id: raw.id, type: 'error', message: 'Codex request timed out.' }); stop(); }
         }, raw.op === 'ask' ? 590_000 : 55_000);
         const mode = codexAccessMode(raw.settings);
-        const entry = {op:raw.op,timer,checkingAccess:mode !== 'project'};
+        // Recheck the destination at the last handoff. Another tab can change
+        // the project source after the editor finishes preparing a snapshot.
+        // Legacy unscoped Codex probes have no account, provider or settings.
+        const scoped = raw.settings !== undefined || raw.providerId !== undefined || raw.accountId !== undefined;
+        const entry = {op:raw.op,timer,checkingAccess:scoped && ['ask','steer','status'].includes(raw.op)};
         pending.set(raw.id, entry);
         if (['ask', 'new-chat', 'history-select'].includes(raw.op)) projectTurns.set(projectId, raw.id);
         if (entry.checkingAccess) {
@@ -68,10 +72,17 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
           // close retires this exact entry, even if its id is later reused.
           const saved = await loadCodexSettings(projectId,raw.accountId).catch(()=>undefined);
           if (ended || pending.get(raw.id) !== entry) return;
-          if (!raw.settings?.enabled || !saved?.enabled || codexAccessMode(saved) !== mode) {
+          if (mode !== 'project' && (!raw.settings?.enabled || !saved?.enabled || codexAccessMode(saved) !== mode)) {
             release(raw.id);
             send({id:raw.id,type:'error',notAccepted:true,errorCode:'access_unverified',
               message:'Access mode could not be verified. Review the project settings before sending again.'});
+            return;
+          }
+          if (!saved || saved.providerId !== raw.providerId || raw.settings && raw.settings.providerId !== raw.providerId ||
+              (raw.op !== 'status' && (!saved.enabled || raw.settings?.enabled === false))) {
+            release(raw.id);
+            send({id:raw.id,type:'error',notAccepted:true,errorCode:'provider_unverified',
+              message:'The saved model source could not be verified. Keep your draft, refresh this project page and review the settings.'});
             return;
           }
           entry.checkingAccess=false;
@@ -139,7 +150,10 @@ export function registerCodexHistory(runtime: typeof chrome.runtime, session: ch
             catch(error){respond({ok:true,revision,items,cacheError:error instanceof Error?error.message.slice(0,1000):'Source protection is unavailable.'});return;}
             respond({ok:true,revision,items});return;
           }
-          if(data.expectedRevision!==revision){respond({ok:false,message:'Queued messages changed in another window. Reload to review the latest queue; nothing was sent.'});return;}
+          if(data.expectedRevision!==revision){respond({ok:false,conflict:true,message:'Queued messages changed in another window. Reload to review the latest queue; nothing was sent.'});return;}
+          // A matching version is required even for identical payloads. A stale
+          // sender must never mistake another tab's admission for its own.
+          if(JSON.stringify(saved?.items ?? [])===JSON.stringify(data.items)){respond({ok:true,revision});return;}
           const nextRevision=crypto.randomUUID();
           const persist=()=>session.set({[key]:{revision:nextRevision,items:data.items}});
           if(cache)await cache.queueWrite({projectId:String(data.projectId),accountId:String(data.accountId)},Array.isArray(saved?.items)?saved.items:[],data.items as unknown[],persist);

@@ -14,6 +14,80 @@ function glyphs(svg: string): string[] {
 }
 
 describe('isolated formula renderer', () => {
+  it.each(['extarrows', 'extpfeil'])('typesets a stretching equality with optional lower math from %s', async provider => {
+    const index = project([], [provider]);
+    const equation = String.raw`\begin{equation}\mathcal R_N(z)\xlongequal{def}~:\prod_{i=1}^N(D+J_i(z))\end{equation}`;
+    const result = await renderFormula(equation, index, true, { tolerant: true });
+    expect(result.diagnostics).toEqual([]);
+    expect(result.unresolvedCommands).toEqual([]);
+    expect(result.svg).toContain('data-mml-node="mover"');
+    expect(glyphs(result.svg)).toContain('220F');
+    const plain = await renderFormula('\\xlongequal{a}', index, false);
+    const both = await renderFormula('\\xlongequal[\\mathrm{longer}]{a}', index, false);
+    expect(both.diagnostics).toEqual([]);
+    expect(both.svg).toContain('data-mml-node="munderover"');
+    // Check the actual equality glyph stretches, not just its outer box.
+    const width = (svg: string) => Number(svg.match(/data-c="3D"[^>]*?scale\(([\d.]+)/)?.[1] ?? 1);
+    expect(width(both.svg)).toBeGreaterThan(width(plain.svg));
+    expect(glyphs(both.svg)).toEqual(expect.arrayContaining(['3D', '6C', '1D44E']));
+  });
+
+  it('respects disabled providers, project overrides and the order of long equality sources', async () => {
+    const tex = '\\xlongequal{a}';
+    const index = project([macro('xlongequal', '\\equiv', 1)], ['extarrows']);
+    const custom = await renderFormula('\\equiv', project(), false);
+    expect((await renderFormula(tex, index, false)).svg).toBe(custom.svg);
+    index.previewSourceOrder = ['file:macros.sty', 'package:extarrows'];
+    expect((await renderFormula(tex, index, false)).svg).toContain('data-mml-node="mover"');
+    for (const packages of [[], ['mathtools'], ['amsmath']]) {
+      expect((await renderFormula(tex, project([], packages), false, {tolerant:true})).unresolvedCommands).toEqual(['xlongequal']);
+    }
+    const unrelated = await renderFormula('\\xtwoheadrightarrow{a}', project([], ['extarrows']), false, {tolerant:true});
+    expect(unrelated.unresolvedCommands).toEqual(['xtwoheadrightarrow']);
+  });
+
+  it.each(['Tr', 'tr', 'det', 'Pr'])('keeps physics %s argument fences visible before a prime, including empty braces', async name => {
+    const index = project([], ['physics']);
+    for (const input of ['', 'A', '\\frac{x}{y}']) {
+      const actual = await renderFormula('\\' + name + '{' + input + "}'", index, false, {tolerant:true});
+      const expected = await renderFormula('\\' + name + '\\left\\{' + input + "\\right\\}'", index, false);
+      expect(actual.diagnostics).toEqual([]);
+      expect(glyphs(actual.svg)).toEqual(glyphs(expected.svg));
+      expect(glyphs(actual.svg).at(-1)).toBe('2032');
+    }
+    expect(glyphs((await renderFormula('\\' + name + "'", index, false)).svg)).not.toContain('7B');
+    expect(glyphs((await renderFormula('\\' + name + "[A]'", index, false)).svg).slice(-4)).toEqual(['5B', '1D434', '5D', '2032']);
+    const longer = ({Tr: 'Trace', tr: 'trace', det: 'determinant', Pr: 'Probability'} as Record<string, string>)[name];
+    const original = await renderFormula('\\' + longer + "{}'", index, false);
+    expect(original.diagnostics).toEqual([]);
+    expect(glyphs(original.svg)).not.toContain('7B');
+    const custom = project([macro(name, 'X_i')], ['physics']);
+    for (const suffix of ["'", "{}'"]) {
+      expect((await renderFormula('\\' + name + suffix, custom, false)).svg)
+        .toBe((await renderFormula('X_i' + suffix, project(), false)).svg);
+    }
+  });
+
+  it('preserves already rendered text while a physics operator argument is still open', async () => {
+    for (const ending of ['{', '[', '{x_{i}', '{\\}']) {
+      const draft = await renderFormula('x+\\Tr' + ending, project([], ['physics']), false, {tolerant:true});
+      expect(glyphs(draft.svg)).toContain('1D465');
+      expect(draft.fallbackText).toBeUndefined();
+    }
+  });
+
+  it('preserves an empty group as a separate prime base after a user macro', async () => {
+    const index = project([macro('A', 'x_i', 0, {kind:'def'})]);
+    const attached = await renderFormula("\\A'", index, false);
+    const separate = await renderFormula("\\A{}'", index, false);
+    expect(attached.svg).toContain('data-mml-node="msubsup"');
+    expect(separate.svg).toContain('data-mml-node="msub"');
+    expect(separate.svg).toContain('data-mml-node="msup"');
+    expect(separate.svg).not.toContain('data-mml-node="msubsup"');
+    // SVG draws a shared superscript before its subscript, unlike two bases.
+    expect(glyphs(separate.svg).sort()).toEqual(glyphs(attached.svg).sort());
+  });
+
   it.each(['\\missing+x', 'x+\\missing+y', 'x+\\missing'])('marks an unknown command red without discarding the surrounding formula: %s', async expression => {
     const result = await renderFormula(expression, project(), false, { tolerant: true });
     expect(result.svg).toContain('data-mml-node="mtext"');

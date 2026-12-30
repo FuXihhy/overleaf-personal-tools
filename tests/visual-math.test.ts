@@ -5,6 +5,7 @@ import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view
 import { mountVisualMathBridge, type VisualSnapshot } from '../src/overleaf/visual-math-bridge';
 import { mountVisualMathRenderer } from '../src/preview/visual-math';
 import { renderFormula } from '../src/preview/render';
+import { attachFormulaDiagnostics } from '../src/preview/diagnostics';
 import { emptyIndex } from '../src/core/types';
 import { parseTex } from '../src/core/parser';
 
@@ -46,6 +47,27 @@ describe('Visual project-aware mathematics', () => {
     element.dispatchEvent(new MouseEvent('mouseup', {bubbles:true})); expect(clicked).toHaveBeenCalledOnce();
     expect(render).toHaveBeenCalledWith('\\cN=(1,0)',false);
   });
+  it('keeps a known custom command rendered when another command is unknown, but falls back on incomplete syntax', async () => {
+    const {element,native}=widget();
+    const index={...emptyIndex(),macros:parseTex('\\newcommand{\\cN}{\\mathcal{N}}','macros.sty').events.flatMap(event=>event.type==='macro'?[event.macro]:[])};
+    const ui=mountVisualMathRenderer({
+      enabled:()=>true,render:(tex,display)=>renderFormula(tex,index,display,{tolerant:true}),
+      diagnose:(body,result)=>attachFormulaDiagnostics(body,result,index,index,'en'),
+    });
+    cleanups.push(()=>ui.destroy());
+    snapshot('\\cN=(1,0)+\\missing');
+    await vi.waitFor(()=>expect(element.dataset.optVisualRendered).toBe('true'));
+    expect(element.querySelectorAll('[data-opt-missing]')).toHaveLength(1);
+    expect(element.querySelector('[data-opt-missing] title')?.textContent).toContain('\\missing · Unrecognized');
+    const expected=await renderFormula('\\mathcal{N}',emptyIndex(),false);
+    const glyph=new DOMParser().parseFromString(expected.svg,'image/svg+xml').querySelector('[data-c]')!;
+    expect(element.querySelector('[data-c]')?.getAttribute('data-c')).toBe(glyph.getAttribute('data-c'));
+    expect(element.contains(native)).toBe(true);
+    snapshot('\\cN+\\missing+{x');await pause();
+    expect(element.dataset.optVisualRendered).toBeUndefined();
+    expect(element.firstElementChild).toBe(native);
+  });
+
   it('ignores late results after a caret click releases the widget', async () => {
     const {element} = widget(); let resolve!: (value:{svg:string;diagnostics:string[]}) => void;
     manager(vi.fn(() => new Promise(done => {resolve=done;}))); snapshot(); await pause();

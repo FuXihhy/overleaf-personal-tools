@@ -1,3 +1,4 @@
+import { composerSettings, type ComposerOptions } from './composer-settings';
 import { createExtensionContext, type ExtensionContext } from '../extension-context';
 import { getLocale, observeLocale } from '../i18n';
 import { emptyIndex, type ProjectIndex } from '../core/types';
@@ -9,8 +10,10 @@ import { renderAssistantMessage, getRenderedMathSource } from './message-rendere
 import { copyRenderedMathSelection, readRenderedSelection, writeClipboardText } from './clipboard';
 import { mathFeedbackStyles, createMathSelectionFeedback, createFormulaCopyToast } from './selection-feedback';
 import type { QueuedPrompt, CapturedPrompt } from './prompt-queue';
+import { createTurnNavigator } from './turn-navigator';
 import { createConversationTitle } from './conversation-title';
-import { createConversationHistory, type CodexConversationPage } from './conversation-history';
+import { latestMatch, matchNotice, MAX_MATCH_PAGES, revealHistoryHit } from './history-match';
+import { createConversationHistory, type CodexConversationPage, type ConversationHistoryOptions } from './conversation-history';
 import type { ConversationMetadataStore } from './conversation-metadata';
 export type { CodexPanelConversation, CodexConversationPage } from './conversation-history';
 
@@ -25,7 +28,7 @@ export interface CodexConnectionState {
   readerError?: string;
   checkedAt?: number;
 }
-export interface CodexPanelOptions {
+export interface CodexPanelOptions extends ComposerOptions {
   projectId: string;
   position?: 'left' | 'right';
   onPositionChange?(position: 'left' | 'right'): void | Promise<void>;
@@ -36,22 +39,26 @@ export interface CodexPanelOptions {
   onQueue?(question: string, selection?: CodexSelection, answerQuote?: CodexAnswerQuote): Promise<void>;
   onSteer?(question: string, selection?: CodexSelection, answerQuote?: CodexAnswerQuote): Promise<void>;
   onSteerQueued?(id: string): Promise<void>;
+  onQueueEditing?(id?: string): boolean;
+  onEditQueued?(id: string, question: string): Promise<void>;
   onRemoveQueued?(id: string): CapturedPrompt | undefined;
   onResumeQueue?(): void;
   onCancel(): void;
   onNewChat(): Promise<void>;
   onOpenSettings?(): void;
   onReconnect?(): void | Promise<void>;
-  onListConversations?(cursor?: string): Promise<CodexConversationPage>;
+  onListConversations?: ConversationHistoryOptions['list'];
+  onReadConversation?: ConversationHistoryOptions['read'];
+  onCloseHistory?(): void;
   getConversationMetadata?(): ConversationMetadataStore | undefined;
   onSelectConversation?(id: string): Promise<void>;
   onOpenConversationInCodex?(id: string): Promise<void>;
-  onLoadOlderMessages?(): Promise<void>;
+  onLoadOlderMessages?(purpose?: 'search'): Promise<void>;
   onRevealSource?(selection: CodexSelection): Promise<void>;
   context?: ExtensionContext;
 }
 const labels = {
-  en: { newChat: 'New conversation', settings: 'Codex Assistant settings', close: 'Close', send: 'Send', stop: 'Stop generating', queue:'Queue', steer:'Steer now', showMore:'Show more', showLess:'Show less', queued:'Queued messages', queuePaused:'Queue paused', resumeQueue:'Resume queue', editQueued:'Edit queued message', removeQueued:'Remove queued message', queuedSource:'Captured context', steeringUnavailable:'Steering is unavailable for this connection. Queue a follow-up instead.', queueEditingBlocked:'Keep or send your current draft before editing a queued message.', queuedFailed:'Not sent again. Review the conversation before editing or removing this item.',
+  en: { newChat: 'New conversation', settings: 'Codex Assistant settings', close: 'Close', send: 'Send', stop: 'Stop generating', queue:'Queue', steer:'Steer now', showMore:'Show more', showLess:'Show less', queued:'Queued messages', queuePaused:'Queue paused', resumeQueue:'Resume queue', editQueued:'Edit queued message', removeQueued:'Remove queued message', queuedSource:'Captured context', steeringUnavailable:'Steering is unavailable for this connection. Queue a follow-up instead.', queuedFailed:'Not sent again. Review the conversation before editing or removing this item.',
     input: 'Ask about your project…', empty: 'Select a passage in the editor, then ask a question here.',
     cacheSaved: 'Using the complete project saved on Overleaf. Unsaved editor changes could not be verified; wait for Overleaf to save, then sync the project cache if needed.',
     cacheStale: 'Recent edits may not be in the project cache yet. To sync manually, go to Settings → Extension → Codex Assistant → Sync project cache.',
@@ -65,11 +72,11 @@ const labels = {
     goToSource: 'Go to source', sourceLoading: 'Finding the quoted message…', sourceMissing: 'The quoted source is no longer available in this conversation.', sourceAmbiguous: 'Several messages match this quote. The original cannot be identified safely.', sourceBusy: 'The source is in earlier messages. Try again when the current reply finishes.', sourceMore: 'The source is further back. Load earlier messages, then try again.', sourceFailed: 'Unable to return to the quoted source.',
     expandSelection: 'Show full selected passage', collapseSelection: 'Collapse selected passage', latest: 'Jump to latest',
     history: 'Conversation history', back: 'Back to conversation', earlier: 'Load earlier messages', loadingEarlier: 'Loading earlier messages…', earlierFailed: 'Unable to load earlier messages.', retry: 'Retry', moveLeft: 'Move panel to the left', moveRight: 'Move panel to the right', positionFailed: 'Unable to save panel position.', copySource: 'Copy source (Markdown / LaTeX)', copied: 'Copied', copyFailed: 'Unable to copy. Check clipboard access.', remoteActive: 'Codex desktop is replying…', remoteUnknown: 'Sync temporarily unavailable. Retrying automatically…', remotePending: 'Waiting for the other page. Sync will resume automatically.' },
-  zh: { newChat: '新建对话', settings: 'Codex Assistant 设置', close: '关闭', send: '发送', stop: '停止生成', queue:'排队', steer:'立即引导', showMore:'展开', showLess:'收起', queued:'排队消息', queuePaused:'队列已暂停', resumeQueue:'继续队列', editQueued:'编辑排队消息', removeQueued:'移除排队消息', queuedSource:'已保存上下文', steeringUnavailable:'当前连接不支持引导，请将追问加入队列。', queueEditingBlocked:'请先保留或发送当前草稿，再编辑排队消息。', queuedFailed:'没有自动重发。请检查对话后编辑或移除此项。',
+  zh: { newChat: '新建对话', settings: 'Codex Assistant 设置', close: '关闭', send: '发送', stop: '停止生成', queue:'排队', steer:'立即引导', showMore:'展开', showLess:'收起', queued:'排队消息', queuePaused:'队列已暂停', resumeQueue:'继续队列', editQueued:'编辑排队消息', removeQueued:'移除排队消息', queuedSource:'已保存上下文', steeringUnavailable:'当前连接不支持引导，请将追问加入队列。', queuedFailed:'没有自动重发。请检查对话后编辑或移除此项。',
     input: '向 Codex 提问…', empty: '在编辑器中选中一段内容，然后在这里提问。',
     cacheSaved: '已使用 Overleaf 上保存的完整项目，暂未确认编辑器中尚未保存的修改。请等待 Overleaf 保存完成，必要时同步项目缓存。',
-    cacheStale: '检测到修改，项目缓存可能尚未同步。请前往 Settings → Extension → Codex Assistant → Sync project cache 手动同步。',
-    cacheError: '项目缓存读取或恢复失败。请前往 Settings → Extension → Codex Assistant → Sync project cache 手动同步。',
+    cacheStale: '检测到修改，项目缓存可能尚未同步。请前往设置 → 扩展 → Codex Assistant → 同步项目缓存。',
+    cacheError: '项目缓存读取或恢复失败。请前往设置 → 扩展 → Codex Assistant → 同步项目缓存。',
     dismissCacheNotice: '关闭本次提示',
     copyCode: '复制代码',
     removeSelection: '移除引用选区', selected: '已引用选区', user: '你',
@@ -80,11 +87,13 @@ const labels = {
     expandSelection: '展开完整选区', collapseSelection: '收起选区', latest: '回到最新回复',
     history: '对话历史', back: '返回对话', earlier: '加载更早的消息', loadingEarlier: '正在读取更早的消息…', earlierFailed: '暂时无法读取更早的消息。', retry: '重试', moveLeft: '将面板移到左侧', moveRight: '将面板移到右侧', positionFailed: '暂时无法保存面板位置。', copySource: '复制原文（Markdown / LaTeX）', copied: '已复制', copyFailed: '暂时无法复制，请检查剪贴板权限。', remoteActive: 'Codex 桌面端正在回复…', remoteUnknown: '暂时无法同步，正在自动重试…', remotePending: '正在等待另一个页面，随后会自动同步。' },
 };
-type IconName = 'close' | 'new' | 'send' | 'stop' | 'settings' | 'history' | 'back' | 'position' | 'copy' | 'check' | 'source';
+type IconName = 'close' | 'new' | 'send' | 'queue' | 'steer' | 'stop' | 'settings' | 'history' | 'back' | 'position' | 'copy' | 'check' | 'source';
 const icons: Record<IconName, string[]> = {
   close: ['m6 6 12 12', 'M18 6 6 18'],
   new: ['M20 14v6H4V4h9', 'm13 6 5-5 5 5-5 5', 'm12 12 6-6'],
   send: ['m5 3 16 9-16 9 3-9-3-9', 'M8 12h13'],
+  queue: ['M3 5h17M3 12h10M3 19h7','M18 11v10m-4-4 4 4 4-4'],
+  steer: ['M4 20v-6a7 7 0 0 1 7-7h9','m15 2 5 5-5 5'],
   stop: ['M6 6h12v12H6Z'],
   settings: ['M4 7h16', 'M4 17h16', 'M8 4v6', 'M16 14v6'],
   history: ['M12 3a9 9 0 1 1-9 9 9 9 0 0 1 9-9', 'M12 7v5l3 2'],
@@ -124,6 +133,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   let connectionState: CodexConnectionState = { state: 'unknown' }, reconnectPending = false;
   let connectionProviderId = options.getSettings().providerId, announcedConnection = '';
   let followLatest = true, lastScrollTop = 0, layoutDepth = 0;
+  let seekingHistory = false, resumeHistoryMatch: string | undefined, clearHistoryHit: (() => void) | undefined;
   let showingConversations = false, historySwitching = false, loadingOlder = false;
   let position: 'left' | 'right' = options.position === 'right' ? 'right' : 'left', moving = false;
   let historyPaging: { hasOlder: boolean; loading?: boolean; error?: string } = { hasOlder: false };
@@ -207,6 +217,19 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   earlier.append(earlierButton, earlierStatus);
   const empty = node('p', 'opt-codex-empty'); transcript.append(earlier, empty);
   const latest = node('button', 'opt-codex-latest'); latest.type = 'button'; latest.hidden = true; history.append(transcript, latest);
+  const turns = createTurnNavigator(history, transcript, earlierButton, target => {
+    const clearSourceStatus = sourceState || sourceError || sourceLoading;
+    cancelSourceNavigation();
+    if (clearSourceStatus) updateLabels();
+    hideTooltip();
+    pauseFollowing();
+    sourcePausedFollowing = true;
+    transcript.scrollTop += target.getBoundingClientRect().top - transcript.getBoundingClientRect().top - 16;
+    lastScrollTop = transcript.scrollTop;
+  });
+  function indexQuestions() {
+    turns.setTurns(messages.filter(message => message.role === 'user'));
+  }
   const compose = node('form', 'opt-codex-compose');
   let trustedDraft = '';
   const remoteNotice = dismissibleNotice('opt-codex-remote-status'), remoteStatus = remoteNotice.element;
@@ -214,7 +237,12 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   cacheNotice.setAttribute('role', 'status'); cacheNotice.setAttribute('aria-live', 'polite'); cacheNotice.setAttribute('aria-atomic', 'true');
   const cacheNoticeText = node('span', 'opt-codex-cache-notice-text');
   const dismissCacheNotice = iconButton('close');dismissCacheNotice.classList.add('opt-codex-cache-dismiss');
-  cacheNotice.append(cacheNoticeText,dismissCacheNotice);
+  const syncButton=node('button','opt-codex-sync-now');syncButton.type='button';
+  let cacheSyncing=false, cacheSuccessTimer:ReturnType<typeof setTimeout>|undefined;
+  let cacheReceipt:{detail:string; snapshot:unknown; provider?:string}|undefined;
+  cacheNotice.append(cacheNoticeText);
+  if(options.onSyncProjectCache)cacheNotice.append(syncButton);
+  cacheNotice.append(dismissCacheNotice);
   const selectionCard = node('div', 'opt-codex-selection'); selectionCard.hidden = true;
   const selectionHeading = node('div', 'opt-codex-selection-heading');
   const selectionLabel = node('button', 'opt-codex-selection-label'); selectionLabel.type = 'button';
@@ -233,6 +261,87 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const queueList = node('ol', 'opt-codex-queue-list'); queueHeading.append(queueTitle, queueResume); queueView.append(queueHeading, queueList);
   const inputWrap = node('div', 'opt-codex-input-wrap');
   const input = node('textarea'); input.id = 'opt-codex-input'; input.name = 'question'; input.rows = 3; input.maxLength = 16_000;
+  // Project and account are already bound to the lifetime of this panel.
+  // Never write unfinished questions or manuscript selections to disk.
+  type Draft = { value: string; selection?: CodexSelection; answer?: CodexAnswerQuote };
+  const drafts = new Map<string, Draft>();
+  // Failure recovery is local to this tab, provider and conversation. Never
+  // send on restore, including when the acknowledgement was uncertain.
+  const pendingDrafts = new Map<string, Draft[]>();
+  const recovery = node('div','opt-codex-recovery');
+  const recoverText = node('span'), recover = node('button','opt-codex-sync-now'), discard = iconButton('close');
+  recover.type='button'; recovery.hidden=true; recovery.append(recoverText,recover,discard);
+  const draftKey = () => JSON.stringify([draftProvider, draftThread]);
+  function currentDraft(): Draft {
+    return {value:installed?trustedDraft:input.value,selection:selected,answer:answerQuote};
+  }
+  function hasContent(draft: Draft){return !!(draft.value || draft.selection || draft.answer);}
+  function setDraft(draft: Draft){
+    input.value=trustedDraft=draft.value;
+    selected=draft.selection;answerQuote=draft.answer;
+    draftAnswerOrigin=undefined;draftOriginQuote=undefined;
+    selectionExpanded=answerQuoteExpanded=false;clearQuoteCandidate();
+  }
+  function keepFailedDraft(failed:Draft){
+    if(!hasContent(currentDraft()))setDraft(failed);
+    else {
+      const key=draftKey();
+      pendingDrafts.set(key,[failed,...(pendingDrafts.get(key)??[])]);
+    }
+  }
+  function renderRecovery(zh:boolean){
+    const stack=pendingDrafts.get(draftKey()), draft=stack?.[0];
+    recovery.hidden=!draft;
+    if(!draft)return;
+    const label=(zh?'待检查':'Review')+((stack?.length??0)>1?' ('+stack!.length+')':'');
+    recoverText.textContent=label+' · '+(draft.value || draft.selection?.text || draft.answer?.text || '').slice(0,120);
+    recover.textContent=hasContent(currentDraft())?(zh?'切换草稿':'Swap drafts'):(zh?'恢复草稿':'Restore draft');
+    recover.disabled=discard.disabled=sending || historySwitching || followupSubmitting;
+    setLabel(discard,zh?'丢弃这份草稿':'Discard this saved draft');
+  }
+  function takeDraft(event:Event,restore:boolean){
+    if(!userAction(event) || recover.disabled)return;
+    const key=draftKey(),stack=pendingDrafts.get(key),draft=stack?.shift();
+    if(!stack || !draft)return;
+    if(restore){
+      const current=currentDraft();if(hasContent(current))stack.push(current);
+      setDraft(draft);
+    }
+    if(!stack.length)pendingDrafts.delete(key);
+    withViewport(updateLabels);input.focus({preventScroll:true});
+  }
+  recover.onclick=event=>takeDraft(event,true);
+  discard.onclick=event=>takeDraft(event,false);
+  let draftProvider = options.getSettings().providerId, draftThread: string | undefined, identified = false;
+  function changeDraft(thread?: string, started = false) {
+    const provider = options.getSettings().providerId;
+    if (!identified) {
+      // The initial history read may complete after the first selection.
+      identified = true;
+      if (!historySwitching) { draftProvider = provider; draftThread = thread; return; }
+    }
+    if (provider === draftProvider && draftThread === thread) return;
+    turns.dismiss();
+    const oldKey = JSON.stringify([draftProvider, draftThread]);
+    const nextKey = JSON.stringify([provider, thread]);
+    // A first turn only assigns an ID. Keep any follow-up already being typed.
+    if (provider === draftProvider && !draftThread && started && thread) {
+      const waiting=pendingDrafts.get(oldKey);
+      if(waiting){pendingDrafts.set(nextKey,waiting);pendingDrafts.delete(oldKey);}
+      draftThread = thread; drafts.delete(oldKey); return;
+    }
+    const value = installed ? trustedDraft : input.value;
+    if (value || selected || answerQuote) drafts.set(oldKey, {value, selection: selected, answer: answerQuote});
+    else drafts.delete(oldKey);
+    const next = drafts.get(nextKey);
+    drafts.delete(nextKey);
+    draftProvider = provider; draftThread = thread;
+    input.value = trustedDraft = next?.value ?? '';
+    selected = next?.selection; answerQuote = next?.answer;
+    draftAnswerOrigin = undefined; draftOriginQuote = undefined;
+    selectionExpanded = answerQuoteExpanded = false;
+    clearQuoteCandidate();
+  }
   const inputLabel = node('label', 'opt-codex-input-label'); inputLabel.htmlFor = input.id;
   const actions = node('div', 'opt-codex-input-actions');
   const statusNotice = dismissibleNotice('opt-codex-status'), status = statusNotice.element;
@@ -245,7 +354,10 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const send = iconButton('send'), stop = iconButton('stop'); send.type = 'submit';
   const submitActions = node('div', 'opt-codex-submit-actions');
   const sourceMessage = dismissibleNotice('opt-codex-source-notice'), sourceNotice = sourceMessage.element;
-  submitActions.append(send, stop); actions.append(status, connection, connectionAnnouncement, submitActions); inputWrap.append(inputLabel, input, actions); compose.append(remoteStatus, cacheNotice, queueView, quoteSelected, selectionCard, answerCard, sourceNotice, inputWrap);
+  const quick=composerSettings(options, bindTooltip, ()=>{if(alive())updateLabels();},
+    error=>{statusMessage=error instanceof Error?error.message:text().failed;},userAction);
+  if(options.getComposerState)input.rows=2;
+  submitActions.append(send, stop); actions.append(status, connection, connectionAnnouncement, quick.cache, submitActions); inputWrap.append(inputLabel, input, quick.row, actions); compose.append(remoteStatus, cacheNotice, queueView, recovery, quoteSelected, selectionCard, answerCard, sourceNotice, inputWrap);
   const resize = node('div', 'opt-codex-resize'); resize.tabIndex = 0;
   resize.setAttribute('role', 'separator'); resize.setAttribute('aria-orientation', 'vertical');
   const copyNotice = node('span', 'opt-codex-copy-notice'); copyNotice.setAttribute('role', 'status'); copyNotice.setAttribute('aria-live', 'polite');
@@ -258,21 +370,28 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   const conversationTitle = createConversationTitle(panel, () => options.getConversationMetadata?.(), message => {
     if (alive()) titleNotice.update(message, message);
   });
+  const archive = node('div', 'opt-codex-archive');
   const conversations = options.onListConversations && options.onSelectConversation ? createConversationHistory({
     list: options.onListConversations, select: options.onSelectConversation, openInCodex: options.onOpenConversationInCodex,
+    read: options.onReadConversation, onClose: options.onCloseHistory, navigatorHost: archive,
+    renderReply: (target, value) => renderAssistantMessage(target, value, {renderMath, isCurrent: () => alive() && target.isConnected}),
     metadata: options.getConversationMetadata, hideTooltip, onTitleChange: conversationTitle.applyAlias,
     canOpenInCodex: () => !options.getSettings().providerId,
-    onSelected: changed => { showConversation(); if (changed) { followLatest = true; scrollToLatest(); } },
+    onSelected: (changed, match) => {
+      showConversation();
+      if (match && isOpen) void seekHistoryMatch(match);
+      else if (changed) { followLatest = true; scrollToLatest(); }
+    },
     onSwitching: value => { historySwitching = value; updateLabels(); }, bindTooltip,
   }) : undefined;
-  if (conversations) history.after(conversations.element);
+  if (conversations) { archive.append(conversations.element); history.after(archive); }
 
   function hideTooltip() {
     clearTimeout(tooltipTimer); tooltipTimer = undefined;
     tooltipTarget?.removeAttribute('aria-describedby'); tooltipTarget = undefined; tooltip.hidden = true;
   }
   function showTooltip(target: HTMLElement, right: boolean) {
-    if (!alive() || !target.isConnected || target.hidden || (target as HTMLButtonElement).disabled) return;
+    if (!alive() || !target.isConnected || target.hidden || ((target as HTMLButtonElement).disabled && !target.dataset.tooltip)) return;
     const label = target.dataset.tooltip || target.getAttribute('aria-label'); if (!label) return;
     hideTooltip(); tooltipTarget = target; tooltip.textContent = label; tooltip.hidden = false;
     if (!tooltip.isConnected) document.body.append(tooltip);
@@ -293,7 +412,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     target.addEventListener('click', hideTooltip);
     target.addEventListener('keydown', event => { if (event.key === 'Escape') hideTooltip(); });
   }
-  for (const control of [conversationTitle.button, newChat, historyButton, backButton, positionButton, settings, closeButton, dismissCacheNotice, removeSelection, send, stop, connection, selectionLabel, answerLabel, removeAnswer, revealSelection, revealAnswer, resize]) bindTooltip(control);
+  for (const control of [conversationTitle.button, newChat, historyButton, backButton, positionButton, settings, closeButton, dismissCacheNotice, discard, removeSelection, send, stop, connection, selectionLabel, answerLabel, removeAnswer, revealSelection, revealAnswer, resize]) bindTooltip(control);
   bindTooltip(button, true);
   function setLabel(control: HTMLElement, value: string) { control.setAttribute('aria-label', value); control.removeAttribute('title'); }
   function cancelFormulaClick() { clearTimeout(formulaClickTimer); formulaClickTimer = undefined; formulaGesture = undefined; }
@@ -416,22 +535,26 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       : { unknown: 'Not checked', checking: 'Checking', connected: providerId?'Connected':'Local service checked', reconnecting: 'Reconnecting', offline: 'Disconnected', 'auth-required': 'Sign in',blocked:desktopBlocked?'Desktop chat unavailable':cacheBlocked?'Project sync failed':connectionState.projectReaderReady===false?'Project reader unavailable':'Project reader not verified' };
     const state = blocked?'blocked':connectionState.state;
     const label = `${assistantName()} · ${!blocked&&connectionState.message?.slice(0, 80) || words[state]}`;
-    const disabled = !options.onReconnect || reconnectPending || connectionState.state === 'checking' || connectionState.state === 'reconnecting';
+    const disabled = cacheBlocked && options.onSyncProjectCache && blocked && !desktopBlocked ? cacheSyncing || busy || sending : !options.onReconnect || reconnectPending || connectionState.state === 'checking' || connectionState.state === 'reconnecting';
     connection.dataset.state = state; connection.setAttribute('aria-disabled', String(disabled));
-    if (connectionLabel.textContent !== label) connectionLabel.textContent = label;
+    const summary=state==='connected' && !providerId && !connectionState.message ? (zh?'Codex · 已检查':'Codex · Checked'):label;
+    const visible=options.getComposerState?summary:label;
+    if (connectionLabel.textContent !== visible) connectionLabel.textContent = visible;
+    const compact=state==='connected'?assistantName():words[state];
+    if(connection.dataset.compact!==compact)connection.dataset.compact=compact;
     setLabel(connection, label);
     const serviceDetail=desktopBlocked
       ? desktopChatHint(getLocale())
       : !providerId&&connectionState.connectionKind==='standalone'
       ? zh?'已检查扩展启动的独立 Codex CLI 后台，与 Codex 桌面窗口是否打开无关。此检查未运行模型推理，也不代表当前问题已经成功发送。':'Checked the independent Codex CLI service started by this extension. It does not depend on the Codex desktop window being open. This check did not run model inference or confirm that the current question was sent.' : '';
-    const blockedDetail=cacheBlocked?text().cacheError:readerBlocked?connectionState.readerError||(zh?'本机连接尚未验证项目读取工具，请更新辅助程序后重新检查。普通上下文仍可使用。':'The local connection has not verified project reading tools. Update the helper and check again. Normal context remains available.') : '';
+    const blockedDetail=cacheBlocked?(options.onSyncProjectCache?(zh?'项目同步失败，点击重新同步。':'Project sync failed. Click to retry syncing.'):text().cacheError):readerBlocked?connectionState.readerError||(zh?'本机连接尚未验证项目读取工具，请更新辅助程序后重新检查。普通上下文仍可使用。':'The local connection has not verified project reading tools. Update the helper and check again. Normal context remains available.') : '';
     const checked=connectionState.checkedAt!==undefined?(zh?'最近检查：':'Last checked: ')+new Date(connectionState.checkedAt).toLocaleString():'';
     const locale = getLocale(), settings = options.getSettings(), mode = codexAccessMode(settings);
     const access = providerId ? '' : settings.activeAccessMode && settings.activeAccessMode !== mode
       ? (zh ? '本轮 · ' : 'Current turn · ') + codexAccessLabel(locale, settings.activeAccessMode)
         + (zh ? '\n下一轮 · ' : '\nNext turn · ') + codexAccessLabel(locale, mode)
       : panelText(locale, 'codexAccessMode') + ' · ' + codexAccessLabel(locale, mode);
-    connection.dataset.tooltip = [blockedDetail,connectionState.detail?.slice(0, 800),access,serviceDetail,checked, options.onReconnect && !disabled ? zh ? '点击重新检查连接' : 'Click to check the connection again' : ''].filter(Boolean).join('\n') || label;
+    connection.dataset.tooltip = [blockedDetail,cacheBlocked?options.getComposerState?.().cacheFailureMessage:undefined,connectionState.detail?.slice(0, 800),access,serviceDetail,checked, options.onReconnect && !disabled && !cacheBlocked ? zh ? '点击重新检查连接' : 'Click to check the connection again' : ''].filter(Boolean).join('\n') || label;
     // Only meaningful settled transitions are announced. Spinner states and
     // changing retry details stay visual, so streaming updates cannot chatter.
     if (['connected', 'offline', 'auth-required','blocked'].includes(state)) {
@@ -447,7 +570,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     return options.getSettings().busyMessageBehavior === 'steer' && steeringAvailable() && options.onSteer ? 'steer' : 'queue';
   }
   function submissionBlocked() {
-    return !alive() || !input.value.trim() || followupSubmitting || historySwitching || showingConversations || loadingOlder || !!historyPaging.loading
+    return !alive() || quick.isSaving() || cacheSyncing || !input.value.trim() || followupSubmitting || historySwitching || showingConversations || loadingOlder || !!historyPaging.loading
       || remoteState === 'unknown' || busy && busyKind === 'history' || submissionMode() === 'send' && (busy || sending || remoteState !== 'idle');
   }
   function updateLabels() {
@@ -469,7 +592,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     setLabel(positionButton, position === 'left' ? t.moveRight : t.moveLeft); positionButton.disabled = moving;
     positionButton.dataset.position = position;
     historyButton.hidden = !conversations || showingConversations; backButton.hidden = !showingConversations;
-    historyButton.disabled = queued.length > 0 || busy || sending || historySwitching || loadingOlder || !!historyPaging.loading;
+    historyButton.disabled = (busy && busyKind === 'history') || historySwitching || loadingOlder || !!historyPaging.loading
+      || (!options.onReadConversation && (busy || sending || queued.length > 0));
     backButton.disabled = historySwitching;
     const isGenerating = generating();
     const remoteText = remoteState === 'active' ? customProvider ? (getLocale()==='zh' ? '正在回复…' : 'Replying…') : t.remoteActive : remoteState === 'unknown' ? remoteSyncPending ? t.remotePending : t.remoteUnknown : '';
@@ -477,7 +601,20 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     remoteStatus.setAttribute('aria-live',remoteSyncPending?'off':'polite');
     if(remoteSyncPending)remoteStatus.removeAttribute('role');else remoteStatus.setAttribute('role','status');
     remoteNotice.update(remoteText, JSON.stringify([providerId, remoteState, remoteSyncPending]));
-    const cacheText = cacheNoticeKind === 'stale' ? t.cacheStale : cacheNoticeKind === 'error' ? t.cacheError : cacheNoticeKind === 'saved' ? t.cacheSaved : '';
+    const zh=getLocale()==='zh';
+    renderRecovery(zh);
+    const cacheBusy=cacheSyncing || busy || sending || historySwitching || followupSubmitting;
+    const state=options.getComposerState?.();
+    if(cacheReceipt && (cacheReceipt.snapshot!==state?.snapshot || cacheReceipt.provider!==providerId || cacheNoticeKind==='error' || state?.settings.contextMode==='selection'))cacheReceipt=undefined;
+    quick.update(cacheBusy,cacheNoticeKind,cacheSyncing?'busy':cacheReceipt?'done':'',cacheReceipt?.detail);
+    if(syncButton.disabled!==cacheBusy)syncButton.disabled=cacheBusy;
+    const syncLabel=!options.onSyncProjectCache?'':cacheSyncing?(zh?'同步中…':'Syncing…'):(zh?'立即同步':'Sync now');
+    if(syncButton.textContent!==syncLabel)syncButton.textContent=syncLabel;
+    const cacheText = options.onSyncProjectCache ? (
+      cacheNoticeKind==='error'?(zh?'项目缓存读取失败，草稿已保留。':'Project cache unavailable. Your draft is safe.'):
+      cacheNoticeKind==='stale'?(zh?'项目缓存可能缺少最近的修改。':'Recent edits may be missing from the cache.'):
+      cacheNoticeKind==='saved'?(zh?'已使用保存版本，暂未确认最新编辑。':'Using the saved project. Recent edits are unverified.'):''
+    ) : cacheNoticeKind === 'stale' ? t.cacheStale : cacheNoticeKind === 'error' ? t.cacheError : cacheNoticeKind === 'saved' ? t.cacheSaved : '';
     // Meaningful state changes are announced once; streamed/status updates must
     // not repeatedly replace this persistent guidance or steal input focus.
     if(cacheNoticeText.textContent!==cacheText)cacheNoticeText.textContent=cacheText;
@@ -486,12 +623,22 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     if(cacheNotice.hidden!==hideCacheNotice)cacheNotice.hidden=hideCacheNotice;
     panel.dataset.clickToCopy = String(!!options.getSettings().clickToCopy);
     if (!options.getSettings().clickToCopy) cancelFormulaClick();
-    setLabel(removeSelection, t.removeSelection); setLabel(resize, t.resize); setLabel(send, t.send); setLabel(stop, t.stop);
-    send.hidden=false; send.dataset.mode=submissionMode(); stop.hidden=!isGenerating; stop.disabled=false;
+    setLabel(removeSelection, t.removeSelection); setLabel(resize, t.resize); setLabel(stop, t.stop);
+    const submission=submissionMode();
+    if(send.dataset.mode!==submission) {
+      send.dataset.mode=submission;send.replaceChildren(icon(submission));
+      if(tooltipTarget===send)hideTooltip();
+    }
+    setLabel(send,t[submission]);
+    send.hidden=false; stop.hidden=!isGenerating; stop.disabled=false;
     renderQueue();
     latest.textContent = `↓ ${t.latest}`; input.placeholder = customProvider && getLocale()==='zh' ? '针对项目提问…' : t.input; inputLabel.textContent=input.placeholder; input.setAttribute('aria-label', input.placeholder); empty.textContent = t.empty;
     // Progress belongs beside the active assistant's name, never below the draft.
-    statusNotice.update(statusMessage, statusMessage, !busy);
+    // The recovery banner already identifies this exact failed attempt. Keep
+    // unrelated errors visible and retain technical details on the status tip.
+    const duplicate=cacheNoticeKind==='error' && !!statusMessage && statusMessage===options.getComposerState?.().cacheFailureMessage
+      && /^(?:完整项目同步失败|Complete project synchronization failed)/.test(statusMessage);
+    statusNotice.update(duplicate?'':statusMessage, statusMessage, !busy);
     const active = messages.at(-1);
     for (const message of messages) {
       message.roleName.textContent = message.role === 'user' ? t.user : assistantName();
@@ -511,7 +658,9 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     earlierButton.disabled = busy || sending || historySwitching || loadingOlder || !!historyPaging.loading;
     earlierStatus.textContent = historyPaging.error || (loadingOlder || historyPaging.loading ? t.loadingEarlier : '');
     earlierStatus.hidden = !earlierStatus.textContent;
-    conversations?.setBusy(busy || sending || loadingOlder || !!historyPaging.loading);
+    turns.update();
+    conversations?.setBusy((busy && busyKind === 'history') || loadingOlder || !!historyPaging.loading);
+    conversations?.setReadOnly(!!options.onReadConversation && ((busy && busyKind === 'generation') || sending || queued.length > 0 || remoteState === 'active'));
     quoteSelected.textContent = t.quoteAnswer;
     quoteSelected.hidden = !quoteCandidate || !isOpen || showingConversations;
     quoteSelected.disabled = historySwitching || busy && busyKind === 'history';
@@ -585,11 +734,11 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     updateLabels(); input.focus();
   }
   function showConversations() {
-    if (!conversations || busy || sending || historySwitching || loadingOlder || historyPaging.loading) return;
-    clearQuoteCandidate(); showingConversations = true; history.hidden = true; compose.hidden = true; hideTooltip(); cancelFormulaClick();
+    if (!conversations || historyButton.disabled) return;
+    turns.dismiss(); clearQuoteCandidate(); showingConversations = true; history.hidden = true; compose.hidden = true; hideTooltip(); cancelFormulaClick();
     conversations.show(); updateLabels(); backButton.focus();
   }
-  function close() { conversationTitle.close(); clearQuoteCandidate(); const wasOpen = isOpen; isOpen = false; selectionFeedback.refresh();copyToast.hide();conversations?.dismissActions();panel.hidden = true; button.classList.remove('open-rail'); button.setAttribute('aria-selected', 'false'); resizeCleanup?.(); hideTooltip(); cancelFormulaClick(); if (wasOpen) options.onVisibilityChange?.(false); }
+  function close() { turns.dismiss(); cancelHistoryMatch(); conversationTitle.close(); clearQuoteCandidate(); const wasOpen = isOpen; isOpen = false; selectionFeedback.refresh();copyToast.hide();conversations?.dismissActions();panel.hidden = true; button.classList.remove('open-rail'); button.setAttribute('aria-selected', 'false'); resizeCleanup?.(); hideTooltip(); cancelFormulaClick(); if (wasOpen) options.onVisibilityChange?.(false); }
   function nativeNavigation(event: MouseEvent) {
     if (!isOpen || position === 'right' || !(event.target instanceof Element)) return;
     // Revealing a source may temporarily mount Overleaf's native file tree.
@@ -619,10 +768,14 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     withViewport(() => { position = next; mount(); updateLabels(); });
   }
   function interruptSourceScroll() {
+    if (seekingHistory) cancelHistoryMatch();
     if (!sourceScrolling) return;
     sourceRequest++; sourceScrolling = false; finishSourceScroll?.();
   }
-  function scrollToLatest() { interruptSourceScroll(); sourcePausedFollowing = false; transcript.scrollTop = transcript.scrollHeight; lastScrollTop = transcript.scrollTop; updateFollowing(); }
+  function scrollToLatest() {
+    turns.resume(); interruptSourceScroll(); sourcePausedFollowing = false;
+    transcript.scrollTop = transcript.scrollHeight; lastScrollTop = transcript.scrollTop; updateFollowing();
+  }
   function withViewport(mutate: () => void, changedMessage?: HTMLElement) {
     if (layoutDepth) { mutate(); return; }
     const previousTop = transcript.scrollTop, bounds = transcript.getBoundingClientRect();
@@ -793,7 +946,57 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     message.process.dataset.state = state;
     updateProcessLabel(message);
   }
+  function cancelHistoryMatch() {
+    resumeHistoryMatch = undefined;
+    clearHistoryHit?.(); clearHistoryHit = undefined;
+    if (seekingHistory) { seekingHistory = false; sourceRequest++; }
+  }
+  async function seekHistoryMatch(query: string) {
+    cancelSourceNavigation();
+    const request = ++sourceRequest;
+    const current = () => alive() && isOpen && !showingConversations && request === sourceRequest;
+    pauseFollowing();
+    let hit = latestMatch(messages, query);
+    if (!hit && options.onLoadOlderMessages && historyPaging.hasOlder) {
+      seekingHistory = loadingOlder = true;
+      updateLabels();
+      try {
+        for (let page = 0; page < MAX_MATCH_PAGES && historyPaging.hasOlder; page++) {
+          const count = messages.length;
+          await options.onLoadOlderMessages('search');
+          if (!current()) return;
+          if (historyPaging.error) throw new Error(historyPaging.error);
+          if (messages.length <= count) break;
+          hit = latestMatch(messages.slice(0, messages.length - count), query);
+          if (hit) break;
+        }
+      } catch (error) {
+        if (current()) sourceError = error instanceof Error ? error.message : text().earlierFailed;
+        return;
+      } finally {
+        seekingHistory = loadingOlder = false;
+        if (alive()) updateLabels();
+      }
+    }
+    if (!current()) return;
+    if (!hit) {
+      if (historyPaging.hasOlder) resumeHistoryMatch = query;
+      sourceError = matchNotice(getLocale() === 'zh', historyPaging.hasOlder);
+      transcript.scrollTop = lastScrollTop = 0;
+      updateLabels();
+      return;
+    }
+    updateUserOverflow(hit);
+    if (hit.expand && !hit.expand.hidden) {
+      hit.userExpanded = true; hit.body.dataset.expanded = 'true'; updateLabels();
+    }
+    sourcePausedFollowing = true;
+    clearHistoryHit = revealHistoryHit(transcript, hit.body, query);
+    lastScrollTop = transcript.scrollTop;
+    pauseFollowing();
+  }
   function cancelSourceNavigation() {
+    cancelHistoryMatch();
     // A replaced chat invalidates lookup effects, but the native file navigator
     // still owns its temporary rail until its finally block finishes restoring it.
     sourceRequest++; sourceLoading = manuscriptSourcePending; sourceScrolling = false; sourceState = undefined; sourceError = '';
@@ -856,6 +1059,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   }
   async function revealQuotedSource(value: CodexSelection | CodexAnswerQuote, localOrigin?: Message) {
     if (!alive() || sourceLoading || historySwitching || busy && busyKind === 'history') return;
+    cancelHistoryMatch();
     const request = ++sourceRequest; sourceState = undefined; sourceError = ''; hideTooltip(); cancelFormulaClick();
     const current = () => alive() && request === sourceRequest;
     if ('path' in value) {
@@ -941,7 +1145,13 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   }
   function appendMessage(role: 'user' | 'assistant', value: string, selection?: CodexSelection, answerQuote?: CodexAnswerQuote) {
     if (!alive()) return;
-    withViewport(() => { empty.hidden = true; const message = createMessage({ role, text: value, selection, answerQuote }); messages.push(message); transcript.append(message.element); updateLabels(); });
+    withViewport(() => {
+      empty.hidden = true;
+      const message = createMessage({ role, text: value, selection, answerQuote });
+      messages.push(message); transcript.append(message.element);
+      if (role === 'user') indexQuestions();
+      updateLabels();
+    });
   }
   function flushStream() {
     clearTimeout(streamTimer); streamTimer = undefined;
@@ -970,6 +1180,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     withViewport(() => {
       for (const message of messages) {message.dispose?.();message.disposeActivity?.();userSizeObserver?.unobserve(message.body);} messages.length = 0; transcript.replaceChildren(earlier, empty); empty.hidden = values.length > 0;
       for (const value of values) if (['user', 'assistant'].includes(value.role) && typeof value.text === 'string') { const message = createMessage(value); messages.push(message); transcript.append(message.element); }
+      indexQuestions();
     });
     updateLabels();
   }
@@ -1011,7 +1222,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       // the user's browser selection, expanded quotes or hydrated formulas.
       let after: Element = empty;
       for (const message of next) { if (after.nextElementSibling !== message.element) after.after(message.element); after = message.element; }
-      messages.splice(0, messages.length, ...next); empty.hidden = next.length > 0; updateLabels();
+      messages.splice(0, messages.length, ...next); empty.hidden = next.length > 0; indexQuestions(); updateLabels();
     });
   }
   function prependMessages(values: CodexPanelMessage[]) {
@@ -1021,16 +1232,58 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       const first = messages[0]?.element ?? empty, count = messages.length;
       for (const value of values) if (['user', 'assistant'].includes(value.role) && typeof value.text === 'string') { const message = createMessage(value); messages.push(message); transcript.append(message.element); }
       const added = messages.splice(count); messages.unshift(...added); first.before(...added.map(message => message.element));
+      indexQuestions();
     });
     updateLabels();
   }
+  // Keep the queue editor independent of the main composer and its two quotes.
+  type QueueEdit = {id: string; field: HTMLTextAreaElement; saving: boolean; controls: HTMLElement};
+  let queuedEdit: QueueEdit | undefined;
+  function editQueueItem(item: QueuedPrompt) {
+    if (queuedEdit || !options.onEditQueued || !options.onQueueEditing?.(item.id)) return;
+    beginStatusAction();
+    const field = node('textarea', 'opt-codex-queue-question'); field.maxLength = input.maxLength; field.rows = 3;
+    field.value = item.prompt.question; field.setAttribute('aria-label', text().editQueued);
+    let trusted = field.value;
+    const editing: QueueEdit = { id: item.id, field, saving: false, controls: node('div','opt-codex-queued-controls') };
+    queuedEdit = editing;
+    const cancel = node('button', 'opt-codex-queue-action', getLocale() === 'zh' ? '取消' : 'Cancel');
+    const save = node('button', 'opt-codex-queue-action', getLocale() === 'zh' ? '保存' : 'Save');
+    save.type = cancel.type = 'button';
+    function finish() {
+      if (!alive() || editing !== queuedEdit) return;
+      queuedEdit = undefined; options.onQueueEditing?.(); renderQueue(); input.focus({preventScroll:true});
+    }
+    field.oninput = event => { if (userAction(event)) { trusted = field.value; save.disabled = !trusted.trim(); } };
+    field.onkeydown = event => {
+      if (event.isComposing || !userAction(event)) return;
+      if (event.key === 'Escape' && !editing.saving) { event.preventDefault(); event.stopPropagation(); finish(); }
+    };
+    cancel.onclick = event => { if (userAction(event) && !editing.saving) finish(); };
+    save.onclick = async event => {
+      if (!userAction(event) || !options.onEditQueued || editing !== queuedEdit || editing.saving || !trusted.trim()) return;
+      if (field.value !== trusted) { field.value = trusted; field.focus(); return; }
+      editing.saving = true; save.disabled = cancel.disabled = field.disabled = true;
+      try { await options.onEditQueued(item.id, trusted.trim()); finish(); }
+      catch (error) {
+        if (!alive() || editing !== queuedEdit) return;
+        editing.saving = false; save.disabled = cancel.disabled = field.disabled = false;
+        statusMessage = error instanceof Error ? error.message : text().failed; updateLabels(); field.focus();
+      }
+    };
+    editing.controls.append(cancel,save);
+    renderQueue(); field.focus();
+  }
   function renderQueue() {
     const t=text(); queueView.hidden=!queued.length; queueTitle.textContent=`${queuePaused?t.queuePaused:t.queued} · ${queued.length}`;
-    queueResume.textContent=t.resumeQueue; queueResume.hidden=!queuePaused; queueResume.disabled=busy || followupSubmitting || queued.some(item=>item.state==='failed');
+    queueResume.textContent=t.resumeQueue; queueResume.hidden=!queuePaused; queueResume.disabled=busy || !!queuedEdit || followupSubmitting || queued.some(item=>item.state==='failed');
     const canPromote=!!options.onSteerQueued && steeringAvailable() && !followupSubmitting && !historySwitching && !loadingOlder && !historyPaging.loading;
     const currentMode = codexAccessMode(options.getSettings());
-    const key=JSON.stringify([queued.map(item=>({id:item.id,question:item.prompt.question,state:item.state,error:item.error,selection:item.prompt.selection?.path,files:item.prompt.sourceFileCount ?? item.prompt.files.length,access:codexAccessMode(item.prompt.settings)})),getLocale(),canPromote,followupSubmitting,options.getSettings().providerId,currentMode]);
-    if(queueList.dataset.renderKey===key)return; queueList.dataset.renderKey=key;queueList.replaceChildren();
+    const key=JSON.stringify([queued.map(item=>({id:item.id,question:item.prompt.question,state:item.state,error:item.error,selection:item.prompt.selection?.path,files:item.prompt.sourceFileCount ?? item.prompt.files.length,access:codexAccessMode(item.prompt.settings)})),getLocale(),canPromote,followupSubmitting,options.getSettings().providerId,currentMode,remoteState,options.getSettings().activeAccessMode]);
+    const renderKey = key + (queuedEdit?.id ?? '');
+    if(queueList.dataset.renderKey===renderKey)return;
+    const editingFocused = queuedEdit && document.activeElement === queuedEdit.field;
+    queueList.dataset.renderKey=renderKey; queueList.replaceChildren();
     for(const item of queued){
       const row=node('li','opt-codex-queued-item'); row.dataset.queueId=item.id;
       const preview=node('div','opt-codex-queued-preview',item.prompt.question); preview.title=item.prompt.question;
@@ -1039,24 +1292,33 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       const modeLabel = !item.prompt.providerId && (capturedMode !== 'project' || capturedMode !== currentMode) ? ' · ' + codexAccessLabel(getLocale(),capturedMode) : '';
       const meta=node('span','opt-codex-queued-context',`${t.queuedSource}${modeLabel}${item.prompt.selection?.path?' · '+item.prompt.selection.path:''}${fileCount?' · '+fileCount+' files':''}`);
       const controls=node('div','opt-codex-queued-controls'),edit=node('button','opt-codex-queue-action'),remove=iconButton('close');edit.type='button';edit.textContent=t.editQueued;setLabel(remove,t.removeQueued);bindTooltip(remove);
+      if (item.id === queuedEdit?.id) {
+        row.append(queuedEdit.field, meta, queuedEdit.controls); queueList.append(row); continue;
+      }
       edit.disabled=remove.disabled=item.state==='sending' || followupSubmitting;
-      edit.onclick=event=>{
-        if(!userAction(event))return;
-        beginStatusAction();
-        if(input.value.trim()){statusMessage=t.queueEditingBlocked;updateLabels();input.focus();return;}
-        const prompt=options.onRemoveQueued?.(item.id);if(!prompt)return;
-        input.value=trustedDraft=prompt.question;selected=prompt.selection;answerQuote=prompt.answerQuote;updateLabels();input.focus({preventScroll:true});
-      };
+      edit.disabled ||= !!queuedEdit || !options.onEditQueued;
+      edit.onclick=event=>{if(userAction(event) && !edit.disabled) editQueueItem(item);};
       remove.onclick=event=>{if(userAction(event))options.onRemoveQueued?.(item.id);};
       if(options.onSteerQueued && !options.getSettings().providerId){
         const promote=node('button','opt-codex-queue-action opt-codex-queue-steer',t.steer);promote.type='button';setLabel(promote,t.steer);bindTooltip(promote);
         promote.disabled=!canPromote || item.state!=='queued' || currentMode!==capturedMode;
+        if(promote.disabled){
+          const zh=getLocale()==='zh',active=options.getSettings().activeAccessMode;
+          const reason=item.state==='failed'?(zh?'请先检查上次发送结果。':'Check the previous delivery first.')
+            :item.state==='sending'||followupSubmitting?(zh?'消息正在发送。':'A message is being sent.')
+            :remoteState==='active'?(zh?'回复由另一窗口处理，只能在该窗口引导。':'This reply is running in another window. Steer it there.')
+            :currentMode!==capturedMode || (active && active!==currentMode)?(zh?'此消息与当前回复的访问模式不同。':'This message and reply use different access modes.')
+            :!generating()?(zh?'当前没有正在生成的回复。':'No reply is running.')
+            :(zh?'当前回复暂不支持引导。':'Steering is unavailable for this reply.');
+          promote.dataset.tooltip=reason;promote.setAttribute('aria-description',reason);
+        }
         promote.onclick=event=>{if(userAction(event) && !promote.disabled)void promoteQueued(item.id);};controls.append(promote);
       }
       controls.append(edit,remove);row.append(preview,meta);
       if(item.state==='failed'){const error=node('p','opt-codex-queued-error',`${item.error || ''} ${t.queuedFailed}`);row.append(error);}
       row.append(controls);queueList.append(row);
     }
+    if (editingFocused) queuedEdit?.field.focus({preventScroll:true});
   }
   async function promoteQueued(id:string) {
     if(!alive() || !options.onSteerQueued || !steeringAvailable() || followupSubmitting || historySwitching || loadingOlder || historyPaging.loading || queued.find(item=>item.id===id)?.state!=='queued')return;
@@ -1074,7 +1336,16 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       await action(original.trim(),selection?{...selection}:undefined,quote?{...quote}:undefined);
       if(!alive())return;
       if(input.value===original)input.value=trustedDraft='';if(selected===selection)selected=undefined;if(answerQuote===quote)answerQuote=undefined;clearQuoteCandidate();
-    }catch(error){if(alive())statusMessage=error instanceof Error?error.message:text().failed;}
+    }catch(error){
+      if(!alive())return;
+      statusMessage=error instanceof Error?error.message:text().failed;
+      if(currentDraft().value!==original || selection!==selected || quote!==answerQuote) {
+        if(input.value===original)input.value=trustedDraft='';
+        if(selected===selection)selected=undefined;
+        if(answerQuote===quote)answerQuote=undefined;
+        keepFailedDraft({value:original,selection,answer:quote});
+      }
+    }
     finally{followupSubmitting=false;if(alive())updateLabels();}
   }
   async function submit() {
@@ -1083,7 +1354,11 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     const question = input.value.trim(), snapshot = selected ? { ...selected } : undefined, originalInput = input.value, answerSnapshot = answerQuote ? { ...answerQuote } : undefined;
     input.value = trustedDraft = ''; selected = undefined; answerQuote = undefined; clearQuoteCandidate(); followLatest = true; sending = true; updateLabels();
     try { if (answerSnapshot) await options.onSend(question, snapshot, answerSnapshot); else await options.onSend(question, snapshot); }
-    catch (error) { statusMessage = error instanceof Error ? error.message : text().failed; if (!input.value) input.value = trustedDraft = originalInput; selected ??= snapshot; answerQuote ??= answerSnapshot; }
+    catch (error) {
+      if(!alive())return;
+      statusMessage = error instanceof Error ? error.message : text().failed;
+      keepFailedDraft({value:originalInput,selection:snapshot,answer:answerSnapshot});
+    }
     finally { sending = false; if (!destroyed) updateLabels(); }
   }
   button.onclick = () => isOpen ? close() : open(); closeButton.onclick = close; settings.onclick = () => options.onOpenSettings?.();
@@ -1104,6 +1379,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   };
   earlierButton.onclick = async () => {
     if (!options.onLoadOlderMessages || busy || sending || loadingOlder || historyPaging.loading || historySwitching) return;
+    if (resumeHistoryMatch) { await seekHistoryMatch(resumeHistoryMatch); return; }
     pauseFollowing(); loadingOlder = true; historyPaging.error = undefined; withViewport(updateLabels);
     try { await options.onLoadOlderMessages(); }
     catch (reason) { if (alive()) historyPaging.error = reason instanceof Error ? reason.message : text().earlierFailed; }
@@ -1120,7 +1396,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     try {
       await options.onNewChat();
       if (!alive()) return;
-      answerQuote = undefined; clearQuoteCandidate(); showConversation(); followLatest = true; scrollToLatest();
+      clearQuoteCandidate(); showConversation(); followLatest = true; scrollToLatest();
       conversationTitle.startNew(isOpen && options.getSettings().askForTitle ? input : undefined);
     }
     catch (error) { statusMessage = error instanceof Error ? error.message : text().newFailed; }
@@ -1142,7 +1418,38 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   compose.onsubmit = event => event.preventDefault();
   send.onclick = submitCurrent;
   stop.onclick=()=>options.onCancel();
-  connection.onclick = async () => {
+  async function syncNow(event:Event) {
+    if(!userAction(event) || !options.onSyncProjectCache || cacheSyncing || busy || sending || historySwitching ||
+        followupSubmitting || quick.isSaving() || options.getSettings().contextMode!=='project')return;
+    cacheReceipt=undefined;clearTimeout(cacheSuccessTimer);
+    cacheSyncing=true;
+    const provider=options.getSettings().providerId;
+    hideTooltip();updateLabels();
+    try {
+      const detail=await options.onSyncProjectCache();
+      if(alive() && options.getSettings().providerId===provider){
+        cacheNoticeDismissed=false;
+        cacheReceipt={detail,snapshot:options.getComposerState?.().snapshot,provider};
+        cacheSuccessTimer=setTimeout(()=>{
+          cacheReceipt=undefined;
+          if(alive())updateLabels();
+        },1800);
+      }
+    } catch(error) {
+      if(alive() && options.getSettings().providerId===provider) {
+        cacheNoticeDismissed=false;
+        if(cacheNoticeKind!=='error')statusMessage=error instanceof Error?error.message:text().failed;
+      }
+    } finally {
+      cacheSyncing=false;
+      if(alive())withViewport(updateLabels);
+    }
+  }
+  quick.cache.onclick=syncButton.onclick=syncNow;
+  connection.onclick = async event => {
+    if(cacheNoticeKind==='error' && options.onSyncProjectCache && options.getSettings().contextMode==='project' && !['offline','auth-required'].includes(connectionState.state) && !connectionState.desktopBlocked){
+      await syncNow(event);return;
+    }
     if (!alive() || connection.getAttribute('aria-disabled') === 'true' || !options.onReconnect) return;
     const providerId = options.getSettings().providerId;
     reconnectPending = true; updateConnection();
@@ -1160,12 +1467,12 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   function update() { if (!alive()) { destroy(); return; } mount(); updateLabels(); }
   function destroy() {
     if (destroyed) return; destroyed = true; cancelSourceNavigation(); close(); clearTimeout(streamTimer);
-    selectionFeedback.destroy();copyToast.destroy();userSizeObserver?.disconnect();
+    turns.destroy(); selectionFeedback.destroy();copyToast.destroy();userSizeObserver?.disconnect();
     for (const timer of copyTimers.values()) clearTimeout(timer); copyTimers.clear();
     for (const message of messages) { message.dispose?.(); message.disposeActivity?.(); } conversations?.destroy(); conversationTitle.destroy(); observer.disconnect(); themeObserver.disconnect(); stopLocale();
     document.removeEventListener('selectionchange', scheduleQuoteCandidate);
     context.signal.removeEventListener('abort', destroy); document.removeEventListener('click', nativeNavigation, true); window.removeEventListener('resize', hideTooltip); window.removeEventListener('resize', cancelFormulaClick);
-    button.remove(); panel.remove(); style.remove(); tooltip.remove(); formulaCache.clear();
+    button.remove(); panel.remove(); style.remove(); tooltip.remove(); formulaCache.clear(); drafts.clear(); pendingDrafts.clear(); clearTimeout(cacheSuccessTimer);
   }
   if (context.alive()) {
     context.signal.addEventListener('abort', destroy, { once: true }); document.addEventListener('click', nativeNavigation, true); window.addEventListener('resize', hideTooltip); window.addEventListener('resize', cancelFormulaClick);
@@ -1180,7 +1487,9 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   return {
     setSelection, clearSelection,
     setConversation(id?: string, title?: string, started = false) {
-      if (alive()) conversationTitle.setConversation(id, title, started);
+      if (!alive()) return;
+      changeDraft(id, started); conversationTitle.setConversation(id, title, started);
+      updateLabels();
     },
     clearAnswerQuote() { if (!alive()) return; answerQuote = undefined; clearQuoteCandidate(); withViewport(updateLabels); },
     setStatus(value: string, onlyIfCurrent?: string) { if (!alive() || onlyIfCurrent !== undefined && statusMessage !== onlyIfCurrent) return; statusMessage = value; withViewport(updateLabels); },
@@ -1204,7 +1513,14 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
       withViewport(() => { historyPaging = { ...value }; updateLabels(); });
     },
     insertSteeringMessage(value:CodexPanelMessage,beforeActive=true){
-      if(!alive())return;withViewport(()=>{const message=createMessage(value),last=messages.at(-1);if(beforeActive && last?.role==='assistant'){messages.splice(messages.length-1,0,message);last.element.before(message.element);}else{messages.push(message);transcript.append(message.element);}updateLabels();});
+      if (!alive()) return;
+      withViewport(() => {
+        const message = createMessage(value), last = messages.at(-1);
+        if (beforeActive && last?.role === 'assistant') {
+          messages.splice(messages.length - 1, 0, message); last.element.before(message.element);
+        } else { messages.push(message); transcript.append(message.element); }
+        indexQuestions(); updateLabels();
+      });
     },
     appendMessage, setAssistantText, setAssistantResponse, setMessages, syncMessages, prependMessages, setPosition, open, close, isOpen: () => isOpen, update, destroy,
   };

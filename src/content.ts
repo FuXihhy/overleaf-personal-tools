@@ -1,3 +1,6 @@
+import { projectSettings } from './codex/provider-preferences';
+import { readCodexDefaults, type CodexDefaults } from './codex/storage';
+import { attachFormulaDiagnostics } from './preview/diagnostics';
 import { captureEditorContext } from './codex/editor-context';
 import { DEFAULT_SETTINGS, emptyIndex, type Settings, type ProjectIndex } from './core/types';
 import { buildProjectIndex } from './core/project-index';
@@ -25,7 +28,7 @@ import { readOverleafAccount } from './overleaf/account';
 import { mountCodexAssistant } from './codex/panel';
 import { CodexClient } from './codex/client';
 import { CodexCatalogue, desktopChatHint, type CatalogueState } from './codex/catalogue';
-import { DEFAULT_CODEX_SETTINGS, codexAccessMode, codexCacheMode, isCodexSelection, sourcePath, validateCodexSettings, type CodexAccessMode, type CodexAnswerQuote, type CodexMessage, type CodexSelection, type CodexCacheInfo } from './codex/types';
+import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_CODEX_SETTINGS, codexAccessMode, codexCacheMode, isCodexSelection, sourcePath, validateCodexSettings, type CodexAccessMode, type CodexAnswerQuote, type CodexMessage, type CodexSelection, type CodexCacheInfo } from './codex/types';
 import { createProjectCachePage } from './codex/cache-lifecycle';
 import { codexStorageKey, loadCodexSettings, saveCodexSettings, saveCodexDefaults, loadCodexMessages, saveCodexMessages, loadCodexPanelPosition, saveCodexPanelPosition, loadCodexClickToCopy, saveCodexClickToCopy, loadCodexCopyToast, saveCodexCopyToast, loadCodexAskForTitle, saveCodexAskForTitle, loadCodexBusyMessageBehavior, saveCodexBusyMessageBehavior } from './codex/storage';
 import { createConversationMetadataStore, type ConversationMetadataStore } from './codex/conversation-metadata';
@@ -35,6 +38,7 @@ import { CodexSourceGuard } from './codex/source-guard';
 import { CodexCacheFreshness } from './codex/cache-freshness';
 import { mergeConversationHistory } from './codex/history-state';
 import { CodexHistorySync } from './codex/history-sync';
+import { QueueConflict, QueueSession } from './codex/queue-session';
 import { PromptQueue, type CapturedPrompt } from './codex/prompt-queue';
 
 type PreviewResult = { svg?: string; dataUrl?: string; width?: number; height?: number; fallbackText?: string; unresolvedCommands?: string[]; draft?: boolean; diagnostics: string[] };
@@ -86,8 +90,9 @@ async function start() {
   let codexSettingsWrite: Promise<void> | undefined;
   let codexSettingsWriteError = '';
   let codexSettingsRevision = 0;
+  let reviewBeforeSending = '';
   let codexCancelled = false;
-  let sourceRecoveryWarning = '';
+  let sourceRecoveryWarning = '', cacheFailureMessage = '';
   let codexNativePending = false;
   let codexHistoryBusy = false;
   let nativeHistoryLoaded = false;
@@ -107,8 +112,8 @@ async function start() {
   function updateSteering() {
     codexPanel.setSteering(activeCanSteer && activeAccessMode === codexAccessMode(model.codex));
   }
-  let queueSave=Promise.resolve();
-  let queueRevision='';
+  const queueSession=accountId && typeof chrome.runtime.sendMessage==='function'
+    ? new QueueSession({projectId,accountId}) : undefined;
   let selectedFile = '';
   let sourceRevealsPending = 0;
   let projectSourceSync: Promise<void> = Promise.resolve();
@@ -122,6 +127,7 @@ async function start() {
   let indexSignature = '';
   let rebuildTimer: ReturnType<typeof setTimeout>;
   const liveDocuments = new Map<string, string>();
+  let snapshotSummary: {count:number; syncedAt:number; mode:ReturnType<typeof codexCacheMode>} | undefined;
   let cacheReadError=false, cachePossiblyStale=false, cacheSavedOnly=false, cacheFailureRevision=0;
   let projectReaderIssue:string|undefined;
   function refreshCacheNotice(){
@@ -172,8 +178,17 @@ async function start() {
       const full = await source.captureFull({ liveDocuments: documents, signal: context.signal });
       const result=await syncCodexProjectSource(full, (op, data) => requestCodex(op, op==='source-begin'?{...data,cacheMode,leaseToken:lease.leaseToken}:data), current);
       if(!current()||readOverleafAccount()!==accountId)throw new Error(codexText('项目页面已改变，旧同步结果不再适用。','The project page changed; the old synchronization result no longer applies.'));
-      if(failureRevision===cacheFailureRevision)cacheReadError=false;
-      cacheSavedOnly=!!(activePath || document.querySelector('.cm-editor')) && !documents.size;cacheFreshness.synced(full.files,captureRevision);refreshCacheNotice();
+      if(failureRevision===cacheFailureRevision){
+        cacheReadError=false;
+        if(cacheFailureMessage){
+          if(sourceRecoveryWarning===cacheFailureMessage)sourceRecoveryWarning='';
+          codexPanel.setStatus('',cacheFailureMessage);
+          if(model.codexStatus===cacheFailureMessage)model.codexStatus='';
+          cacheFailureMessage='';
+        }
+        snapshotSummary={count:result.fileCount,syncedAt:Date.now(),mode:cacheMode};
+      }
+      cacheSavedOnly=!!(activePath || document.querySelector('.cm-editor')) && !documents.size;cacheFreshness.synced(full.files,captureRevision);refreshCacheNotice();codexPanel.update();
       return result;
     });
     projectSourceSync = operation.then(() => {}, () => {});
@@ -227,6 +242,83 @@ async function start() {
     if(model.status===owned.message){model.status=owned.previous;ui.update();}
   }
 
+  function forgetCacheSummary(){
+    snapshotSummary=undefined;cacheRevision=undefined;cacheSavedOnly=cacheReadError=cachePossiblyStale=false;
+    cacheFreshness.reset();
+    if(cacheFailureMessage){
+      codexPanel.setStatus('',cacheFailureMessage);
+      if(model.codexStatus===cacheFailureMessage)model.codexStatus='';
+      if(sourceRecoveryWarning===cacheFailureMessage)sourceRecoveryWarning='';
+      cacheFailureMessage='';
+    }
+    refreshCacheNotice();codexPanel.update();
+  }
+  async function onSyncProjectCache() {
+    if(!context.alive() || !codexReady || !model.codex?.enabled || model.codex.contextMode!=='project')throw new Error(codexText('请先启用完整项目上下文。','Enable complete project context first.'));
+    const generation=codexGeneration,mode=codexCacheMode(model.codex);
+    const result=await captureProjectSnapshot(()=>context.alive() && generation===codexGeneration && !!model.codex?.enabled && mode===codexCacheMode(model.codex),mode,true);
+    const changed=result.uploadedFileCount??result.fileCount;
+    return codexText(`项目缓存已同步：${result.fileCount} 个文件，上传 ${changed} 个，其余复用本机缓存。`,`Project cache synced: ${result.fileCount} files; ${changed} uploaded, the rest reused locally.`);
+  }
+  async function saveCodex(draft:CodexSettings, restore?:CodexDefaults) {
+    codexSettingsRevision++;
+    const write = (async () => {
+      if (!context.alive()) return;
+      const next = projectSettings(draft), previousProvider = provider(), changed = next.providerId !== previousProvider;
+      const enabledChanged = next.enabled !== model.codex?.enabled;
+      // Model/instruction edits affect future requests. Only source/lifecycle
+      // changes need the native connection idle; typing must not await status.
+      if(changed && (promptQueue.length || queuePreparing))throw new Error(codexText('请先处理或移除排队消息，再切换模型来源。','Finish or remove queued messages before switching model sources.'));
+      const persist=async()=>{
+        const previousMode = codexAccessMode(model.codex);
+        const previous = model.codex;
+        const saved = changed && !restore
+          ? await saveCodexSettings(projectId, accountId, next, previousMode, previousProvider ?? null)
+          : await saveCodexSettings(projectId, accountId, next, previousMode, previousProvider ?? null, restore, previous);
+        if (!context.alive()) return;
+        model.codex = saved ?? next;
+        if (changed || restore || previousMode !== codexAccessMode(next) || codexCacheMode(previous)!==codexCacheMode(next)) reviewBeforeSending='';
+        if (saved && JSON.stringify(saved)!==JSON.stringify(next)) {
+          noteSharedChanges(next, saved, 'observe');
+          ui.reconcileCodex(next,saved);
+        }
+        if (restore) {
+          model.codexPanelPosition = restore.panelPosition;
+          model.codexAskForTitle = restore.askForTitle;
+          model.codexBusyMessageBehavior = restore.busyMessageBehavior;
+          model.codexClickToCopy = restore.clickToCopy;
+          model.codexCopyToast = restore.copyToast;
+          codexPanel.setPosition(restore.panelPosition);
+        }
+        if (previousMode !== codexAccessMode(next)) updateSteering();
+        refreshCacheNotice();
+        if (changed) {
+          codexGeneration++; codexClient.close(); codexCatalogue.reset();
+          activeConversationId=draftRetryId=undefined; codexPanel.setConversation(undefined); historyCursor=undefined; syncRevision=undefined;
+          nativeHistoryLoaded=false; historyRestoreError=false;
+          codexMessages=await loadAssistantMessages().catch(()=>[]);
+          if (!context.alive()) return;
+          codexPanel.setMessages(codexMessages); codexPanel.setStatus('');
+          codexPanel.setRemoteState('unknown'); codexPanel.setHistoryPaging({hasOlder:false});
+          if (next.enabled) await restoreNativeHistory(true);
+        }
+        if (!next.enabled && (changed || enabledChanged)) {promptQueue.pause();publishQueue();codexClient.close();codexCatalogue.reset();}
+      };
+      // Reserve the connection before storage awaits so a new send cannot race
+      // a source switch and get closed midway through its answer.
+      if(changed || enabledChanged)await withCodexHistory(persist);
+      else await persist();
+      if(!context.alive())return;
+      if(model.codex?.enabled && (changed || enabledChanged))void codexCatalogue.refresh();
+      codexPanel.update(); if(changed || enabledChanged)historySync?.trigger();
+      if (blockedConversationId && blockedConversationId === activeConversationId) renderConnection();
+      else { model.codexStatus = codexText('已自动保存。', 'Saved automatically.'); ui.update(); }
+    })();
+    codexSettingsWrite = write;
+    try { await write; codexSettingsWriteError = ''; }
+    catch (error) { codexSettingsWriteError = error instanceof Error ? error.message : String(error); throw error; }
+    finally { if (codexSettingsWrite === write) codexSettingsWrite = undefined; }
+  }
   const ui = mountNativeSettings(() => {
     const managed = Object.keys(hostPreferences.project).length > 0
       || (!hasProjectSettings && Object.keys(hostPreferences.defaults).length > 0);
@@ -246,15 +338,18 @@ async function start() {
       if(!cacheRevision)throw new Error('Inspect local versions before clearing retained source.');
       const result=await requestCodex('source-cache-clear',{cacheRevision});cacheRevision=undefined;
       if(!result.cacheInfo)throw new Error('The local helper did not confirm source cleanup.');
+      if(context.alive()){
+        // The helper can keep pinned versions while clearing all others. Never
+        // infer from their count that the version shown here was retained.
+        const cleared=Date.now();
+        forgetCacheSummary();
+        if(accountId && chrome.storage.local)try{
+          await chrome.storage.local.set({[codexStorageKey(projectId,accountId)+':cache-cleared']:cleared});
+        }catch{/* The confirmed local cleanup still succeeded. */}
+      }
       return describeCache(result.cacheInfo);
     },
-    async onSyncProjectCache() {
-      if(!context.alive() || !codexReady || !model.codex?.enabled || model.codex.contextMode!=='project')throw new Error(codexText('请先启用完整项目上下文。','Enable complete project context first.'));
-      const generation=codexGeneration,mode=codexCacheMode(model.codex);
-      const result=await captureProjectSnapshot(()=>context.alive() && generation===codexGeneration && !!model.codex?.enabled && mode===codexCacheMode(model.codex),mode,true);
-      const changed=result.uploadedFileCount??result.fileCount;
-      return codexText(`项目缓存已同步：${result.fileCount} 个文件，上传 ${changed} 个，其余复用本机缓存。`,`Project cache synced: ${result.fileCount} files; ${changed} uploaded, the rest reused locally.`);
-    },
+    onSyncProjectCache,
     async save(draft) {
       if(!context.alive())return;
       const base=validateSettings(draft);
@@ -270,7 +365,7 @@ async function start() {
       reflectCloudBinding();
       const needsIndex=previous.rootFile!==next.rootFile || previous.extraFilesMode!==next.extraFilesMode
         || previous.autoFileName!==next.autoFileName || JSON.stringify(previous.extraFiles)!==JSON.stringify(next.extraFiles);
-      const sourcesChanged=JSON.stringify(previous.previewSources)!==JSON.stringify(next.previewSources);
+      const sourcesChanged=previous.previewOrder!==next.previewOrder || JSON.stringify(previous.previewSources)!==JSON.stringify(next.previewSources);
       const previewChanged=needsIndex || sourcesChanged || previous.preview!==next.preview
         || previous.previewEngine!==next.previewEngine || previous.texBackend!==next.texBackend || previous.texCompiler!==next.texCompiler;
       if(previewChanged) {
@@ -333,48 +428,14 @@ async function start() {
         }
       }
     },
-    async saveCodex(draft) {
-      codexSettingsRevision++;
-      const write = (async () => {
-        if (!context.alive()) return;
-        const next = validateCodexSettings(draft), changed = next.providerId !== provider();
-        const enabledChanged = next.enabled !== model.codex?.enabled;
-        // Model/instruction edits affect future requests. Only source/lifecycle
-        // changes need the native connection idle; typing must not await status.
-        if(changed && (promptQueue.length || queuePreparing))throw new Error(codexText('请先处理或移除排队消息，再切换模型来源。','Finish or remove queued messages before switching model sources.'));
-        const persist=async()=>{
-          const previousMode = codexAccessMode(model.codex);
-          await saveCodexSettings(projectId, accountId, next, previousMode);
-          if (!context.alive()) return;
-          model.codex = next;
-          if (previousMode !== codexAccessMode(next)) updateSteering();
-          refreshCacheNotice();
-          if (changed) {
-            codexGeneration++; codexClient.close(); codexCatalogue.reset();
-            activeConversationId=draftRetryId=undefined; codexPanel.setConversation(undefined); historyCursor=undefined; syncRevision=undefined;
-            nativeHistoryLoaded=false; historyRestoreError=false;
-            codexMessages=await loadAssistantMessages().catch(()=>[]);
-            if (!context.alive()) return;
-            codexPanel.setMessages(codexMessages); codexPanel.clearAnswerQuote(); codexPanel.setStatus('');
-            codexPanel.setRemoteState('unknown'); codexPanel.setHistoryPaging({hasOlder:false});
-            if (next.enabled) await restoreNativeHistory(true);
-          }
-          if (!next.enabled && (changed || enabledChanged)) {promptQueue.pause();publishQueue();codexClient.close();codexCatalogue.reset();}
-        };
-        // Reserve the connection before storage awaits so a new send cannot race
-        // a source switch and get closed midway through its answer.
-        if(changed || enabledChanged)await withCodexHistory(persist);
-        else await persist();
-        if(!context.alive())return;
-        if(model.codex?.enabled && (changed || enabledChanged))void codexCatalogue.refresh();
-        codexPanel.update(); if(changed || enabledChanged)historySync?.trigger();
-        if (blockedConversationId && blockedConversationId === activeConversationId) renderConnection();
-        else { model.codexStatus = codexText('已自动保存。', 'Saved automatically.'); ui.update(); }
-      })();
-      codexSettingsWrite = write;
-      try { await write; codexSettingsWriteError = ''; }
-      catch (error) { codexSettingsWriteError = error instanceof Error ? error.message : String(error); throw error; }
-      finally { if (codexSettingsWrite === write) codexSettingsWrite = undefined; }
+    saveCodex,
+    async restoreCodexDefaults() {
+      await prepareCodexSettings('defaults');
+      const defaults = await readCodexDefaults(accountId);
+      if(!context.alive())return;
+      await saveCodex({...defaults.settings, instructions:model.codex?.instructions || ''}, defaults);
+      model.codexStatus=codexText('已恢复默认设置，保留了本项目的补充要求。','Defaults restored. Project instructions were kept.');
+      ui.update();
     },
     async defaultsCodex() {
       if(!context.alive())return;
@@ -418,10 +479,34 @@ async function start() {
   function accessChanged(queued: boolean) {
     const mode = codexAccessLabel(getLocale(), codexAccessMode(model.codex));
     return new AccessReviewRequired(queued
-      ? codexText(`访问模式已变为「${mode}」。队列已暂停，请编辑消息后重新发送，或恢复原模式再继续。`, `Access mode changed to ${mode}. Queue paused. Edit and resend the message or restore its original mode to resume.`)
+      ? codexText(`访问模式已变为「${mode}」。队列已暂停，请恢复原模式后继续，或移除该条并按新模式提问。`, `Access mode changed to ${mode}. Queue paused. Restore its original mode to resume, or remove it and ask again in the new mode.`)
       : codexText(`访问模式已变为「${mode}」。请确认后重新发送。`, `Access mode changed to ${mode}. Review it before sending again.`));
   }
-  async function prepareCodexSettings(action: 'send' | 'queued' | 'view' | 'defaults' = 'send') {
+  type SettingsAction = 'send' | 'queued' | 'view' | 'defaults' | 'observe';
+  function noteSharedChanges(current:CodexSettings,latest:CodexSettings,action:SettingsAction) {
+    const modeChanged = codexAccessMode(current)!==codexAccessMode(latest);
+    const modelChanged = current.model!==latest.model || current.effort!==latest.effort ||
+      current.apiModel!==latest.apiModel || current.apiEffort!==latest.apiEffort;
+    const contextChanged=codexCacheMode(current)!==codexCacheMode(latest);
+    if(modeChanged){
+      updateSteering();
+      if (blockedConversationId) renderConnection();
+    }
+    if(!modeChanged && !modelChanged && !contextChanged)return;
+    const mode=codexCacheMode(latest);
+    const scope=mode==='normal'?codexText('附近正文','nearby text'):mode==='persistent'
+      ?codexText('完整项目（长期保存）','complete project, kept locally'):codexText('完整项目（按需缓存）','complete project, on-demand cache');
+    const notice=modeChanged?accessChanged(false).message:contextChanged
+      ? codexText(`另一页面已将上下文改为「${scope}」。请核对后再发送。`,`Another page changed context to ${scope}. Review before sending.`)
+      : codexText('另一页面更改了模型或思考强度，请核对输入框下方的选项。','Another page changed the model or reasoning effort. Check the controls below your draft.');
+    // Interrupt last-moment changes, and require review when a different
+    // page expands access, even if it did so while this tab was hidden.
+    if(modeChanged || contextChanged || action==='send')reviewBeforeSending=notice;
+    if(action==='observe' || action==='view')codexPanel.setStatus(notice);
+    if(action==='defaults')throw new AccessReviewRequired(modeChanged?codexText('访问模式已改变。请核对后再设为默认。','The access mode changed. Review it before setting defaults.'):notice);
+    if(action==='queued' && modeChanged){reviewBeforeSending='';throw accessChanged(true);}
+  }
+  async function prepareCodexSettings(action:SettingsAction = 'send') {
     // A closed settings dialog can still have queued or failed autosaves. Never
     // turn its visible selection into a request using the previous settings.
     while(context.alive()) {
@@ -442,14 +527,11 @@ async function start() {
         throw new Error(codexText('另一个页面更改了助手的模型来源或启用状态。请刷新此项目页后再发送；草稿已保留。','Another page changed the assistant model source or enabled state. Refresh this project page before sending; your draft was kept.'));
       if(JSON.stringify(latest)!==JSON.stringify(current)){
         model.codex=latest;refreshCacheNotice();codexPanel.update();ui.refreshForm();ui.update();
-        if (codexAccessMode(current) !== codexAccessMode(latest)) {
-          updateSteering();
-          if (blockedConversationId) renderConnection();
-          // A different tab may have granted broader access. Show the new
-          // setting first and require another user action for this draft.
-          if (action === 'defaults') throw new AccessReviewRequired(codexText('访问模式已改变。请核对后再设为默认。','The access mode changed. Review it before setting defaults.'));
-          if (action !== 'view') throw accessChanged(action === 'queued');
-        }
+        if(current)noteSharedChanges(current,latest,action);
+      }
+      if(action==='send' && reviewBeforeSending){
+        const notice=reviewBeforeSending;reviewBeforeSending='';
+        throw new AccessReviewRequired(notice);
       }
       return;
     }
@@ -534,20 +616,27 @@ async function start() {
       model.codexModelsLoading = state.loading;
       model.codexModelsError = state.error ? codexError(new Error(state.error)) : undefined;
       renderConnection();
+      codexPanel.update();
     },
     Date.now,
     () => context.alive() && codexReady && !!model.codex?.enabled && document.visibilityState === 'visible',
   );
 
   function connectionSummary(message:string):string {
+    if(/native messaging host.*not found|specified native messaging host|(?:native (?:messaging )?host|(?:local )?Codex helper).*not registered|helper not detected/i.test(message)) return codexText('未检测到本机连接程序','Helper not detected');
     if(/workspace (?:routing|connection)|account.*(?:discovery|connection|routing).*timed out/i.test(message)) return codexText('账号连接超时','Timed out');
     if(/sign in|signed in|log in/i.test(message)) return codexText('请先登录','Sign in required');
     return codexText('连接暂时中断','Connection interrupted');
   }
   function codexError(error: unknown): string {
     const message = error instanceof Error ? error.message : String(error);
+    if (getLocale()==='zh') {
+      const translated=translateRuntimeText(message,'zh');
+      if (translated!==message) return translated;
+    }
+    if (message.startsWith('The saved model source could not be verified.')) return codexText('无法确认本项目已保存的模型来源。请保留草稿，刷新页面后核对设置。', message);
     if (/workspace (?:routing discovery|connection) timed out|account.*(?:discovery|connection|routing).*timed out/i.test(message)) return codexText('Codex 账号连接超时；恢复连接后即可加载模型列表。','Codex account connection timed out. Models will load when the connection recovers.');
-    if (/native messaging host.*not found|specified native messaging host|(?:native (?:messaging )?host|(?:local )?Codex helper).*not registered/i.test(message)) return codexText('本机 Codex 连接程序未安装。请完成扩展配套安装后重试。', 'The local Codex helper is not installed. Complete the companion installation and try again.');
+    if (/native messaging host.*not found|specified native messaging host|(?:native (?:messaging )?host|(?:local )?Codex helper).*not registered/i.test(message)) return codexText('未检测到本机 Codex/API 连接程序。请在助手设置中查看安装说明。', 'Codex/API helper not detected. See installation instructions in assistant settings.');
     if (/Codex is still holding this conversation/i.test(message)) return codexText('Codex 桌面仍占用这个对话。历史会继续同步；目前请在 Codex 续聊，或等待它释放会话后再从这里发送。', message);
     if (/New messages arrived from Codex/i.test(message)) return codexText('Codex 中有新消息。请等待对话同步后再发送，输入的问题已保留。', message);
     return message.slice(0, 1500);
@@ -600,7 +689,7 @@ async function start() {
       if(!context.alive())return;
       await requestCodex('new-chat');
       if (!context.alive()) return;
-      codexMessages = []; codexPanel.setMessages([]); codexPanel.clearAnswerQuote();
+      codexMessages = []; codexPanel.setMessages([]);
       selectConversation(undefined);historyCursor=undefined;nativeHistoryLoaded=true;
       syncRevision=undefined;remoteConversationState='idle';codexPanel.setRemoteState('idle');
       codexPanel.setHistoryPaging({hasOlder:false});
@@ -618,7 +707,7 @@ async function start() {
       if (prepared) checkCapturedAccess(prepared.settings, true);
       if (!context.alive() || codexSending || codexHistoryBusy || !model.codex?.enabled) throw new Error(codexText('请等待当前操作完成。','Wait for the current operation to finish.'));
       if(prepared && (prepared.providerId!==provider() || prepared.conversationId!==activeConversationId))throw new Error(codexText('排队消息属于其他对话，请检查后再发送。','The queued message belongs to another conversation. Review it before sending.'));
-      if(prepared?.settings.contextMode==='project' && !prepared.snapshotId)throw new Error(codexText('这条旧排队消息仅保存了项目节选。请编辑后重新发送，以重新捕获完整项目。','This older queued message contains only excerpts. Edit and send it again to capture the complete project.'));
+      if(prepared?.settings.contextMode==='project' && !prepared.snapshotId)throw new Error(codexText('此旧消息仅保存了项目节选。请复制问题、移除旧消息并重新提问，以读取完整项目。','This older queued message contains only excerpts. Copy the question, remove this entry and ask again to capture the complete project.'));
       if (!codexReady) throw new Error(codexText('项目仍在载入，请稍后重试。', 'The project is still loading. Try again shortly.'));
       question = question.trim(); if (!question) return;
       if (question.length > 16_000) throw new Error(codexText('问题超过 16000 字符，请缩短后发送。', 'Please keep the question under 16,000 characters.'));
@@ -627,7 +716,7 @@ async function start() {
       codexCancelled = false; codexNativePending = false;
       if(!promptQueue.length)promptQueue.resume();
       codexSending = true; model.codexBusy = true; codexPanel.setBusy(true); ui.update();
-      const settings = prepared?.settings ?? { ...model.codex };
+      const settings = prepared?.settings ?? validateCodexSettings(model.codex);
       const quotedSelection = selection ? { ...selection, before: '', after: '' } : undefined;
       const quotedAnswer = answerQuote ? { ...answerQuote } : undefined;
       const previousMessages = codexMessages;
@@ -704,7 +793,7 @@ async function start() {
           const guard=guardProjectSnapshot(snapshotId,codexCacheMode(settings),()=>context.alive() && generation===codexGeneration && !codexCancelled,error=>{
             cacheFailure();
             sourceRecoveryWarning=codexText('项目缓存恢复未完成：','Project cache recovery did not complete: ')+codexError(error);
-            codexPanel.setStatus(sourceRecoveryWarning);
+            cacheFailureMessage=sourceRecoveryWarning;codexPanel.setStatus(sourceRecoveryWarning);
           });
           sourceGuards.add(guard);await guard.ensure();guard.start();
         }
@@ -764,7 +853,7 @@ async function start() {
         if (result.activityStatus !== undefined) { structuredResponse = true; answerMessage.activityStatus = result.activityStatus; }
         if (structuredResponse) answerMessage.activityStatus = codexCancelled ? 'interrupted' : answerMessage.activityStatus === 'interrupted' ? 'interrupted' : 'completed';
         showAnswer();
-        codexPanel.setStatus(codexCancelled ? codexText('已停止。', 'Stopped.') : sourceRecoveryWarning || note);
+        codexPanel.setStatus(codexCancelled ? codexText('已停止。', 'Stopped.') : sourceRecoveryWarning || (snapshotSummary && !prepared ? '' : note));
       } catch (error) {
         if (context.alive() && generation === codexGeneration && !codexCancelled) {
           // Roll back only requests that never left this page or were explicitly
@@ -780,7 +869,10 @@ async function start() {
           }
           if (error instanceof AccessReviewRequired) throw error;
           if (submitted) codexCatalogue.reportFailure(error);
-          model.codexStatus = codexError(error)+(submitted?'':codexText(' 问题尚未发送，草稿与引用已保留。',' The question was not sent. Your draft and quotations were kept.')); codexPanel.setStatus(model.codexStatus); throw new Error(model.codexStatus);
+          model.codexStatus = codexError(error)+(submitted?'':codexText(' 问题尚未发送，草稿与引用已保留。',' The question was not sent. Your draft and quotations were kept.'));
+          if(cacheReadError && !submitted && /^(?:完整项目同步失败|Complete project synchronization failed)/.test(model.codexStatus))
+            cacheFailureMessage=model.codexStatus;
+          codexPanel.setStatus(model.codexStatus); throw new Error(model.codexStatus);
         }
       } finally {
         for(const guard of sourceGuards)guard.stop();sourceGuards.clear();
@@ -798,19 +890,16 @@ async function start() {
       }
   }
   function saveQueue() {
-    if(!accountId || typeof chrome.runtime.sendMessage!=='function')return Promise.resolve();
-    const items=promptQueue.snapshot();
-    queueSave=queueSave.catch(()=>{}).then(async()=>{
-      const result=await chrome.runtime.sendMessage({type:'opt:codex-queue',projectId,accountId,action:'write',expectedRevision:queueRevision,items});
-      if(!result?.ok || typeof result.revision!=='string')throw new Error(result?.message || 'Queued messages could not be saved.');
-      queueRevision=result.revision;
-    });return queueSave;
+    return queueSession?.save(promptQueue.snapshot()) ?? Promise.resolve();
+  }
+  function queueConflictNotice(){
+    return codexText('另一页面正在处理同一队列。已暂停，未重复发送。请在原页面检查后继续。','Another tab changed this queue. Paused to avoid sending twice. Check the other tab before continuing.');
   }
   function publishQueue(persist=true) {
     codexPanel.setQueue(promptQueue.items.filter(item=>!queuePendingIds.has(item.id)),promptQueue.paused);
-    if(persist)void saveQueue().catch(()=>{
+    if(persist)void saveQueue().catch(error=>{
       if(!context.alive())return;promptQueue.pause();codexPanel.setQueue(promptQueue.items.filter(item=>!queuePendingIds.has(item.id)),true);
-      codexPanel.setStatus(codexText('排队消息暂时无法保存在浏览器中，队列已暂停。请保留文本后再刷新。','Queued messages could not be saved in this browser. The queue is paused; keep the text before refreshing.'));
+      codexPanel.setStatus(error instanceof QueueConflict ? queueConflictNotice() : codexText('排队消息暂时无法保存在浏览器中，队列已暂停。请保留文本后再刷新。','Queued messages could not be saved in this browser. The queue is paused; keep the text before refreshing.'));
     });
   }
   async function capturePrompt(question:string,selection?:CodexSelection,answerQuote?:CodexAnswerQuote):Promise<CapturedPrompt>{
@@ -818,7 +907,7 @@ async function start() {
     await prepareCodexSettings();
     if(!model.codex?.enabled || !context.alive())throw new Error(codexText('项目仍在载入，请稍后重试。','The project is still loading. Try again shortly.'));
     question=question.trim();if(!question || question.length>16_000)throw new Error(codexText('问题需为 1–16000 个字符。','Keep the question between 1 and 16,000 characters.'));
-    const generation=codexGeneration, settings={...model.codex},providerId=provider();
+    const generation=codexGeneration, settings=validateCodexSettings(model.codex),providerId=provider();
     const prompt:CapturedPrompt={question,settings,providerId,conversationId:activeConversationId,selection:selection?{...selection}:undefined,answerQuote:answerQuote?{...answerQuote}:undefined,files:[],note:''};
     if(settings.contextMode==='project'){
       const result=await captureProjectSnapshot(()=>context.alive() && !!model.codex?.enabled && generation===codexGeneration && providerId===provider(),codexCacheMode(settings));
@@ -833,7 +922,7 @@ async function start() {
     queuePreparing++;
     try{
       const id=promptQueue.add(await capturePrompt(question,selection,answerQuote));queuePendingIds.add(id);
-      try{await saveQueue();}catch(error){queuePendingIds.delete(id);promptQueue.remove(id);promptQueue.pause();publishQueue(false);throw new Error(codexText('无法保存排队消息，问题与选区已保留。请检查浏览器存储后重试。','Could not save the queued message. Your question and selection were kept; check browser storage and try again.'));}
+      try{await saveQueue();}catch(error){queuePendingIds.delete(id);promptQueue.remove(id);promptQueue.pause();publishQueue(false);throw new Error(error instanceof QueueConflict ? queueConflictNotice() : codexText('无法保存排队消息，问题与选区已保留。请检查浏览器存储后重试。','Could not save the queued message. Your question and selection were kept; check browser storage and try again.'));}
       queuePendingIds.delete(id);publishQueue(false);
     }
     finally{queuePreparing--;void drainQueue();}
@@ -845,14 +934,14 @@ async function start() {
     let sourceGuard:CodexSourceGuard|undefined,steerAccepted=false;
     try{
       const prompt=prepared ?? await capturePrompt(question,selection,answerQuote);
-      if(prompt.settings.contextMode==='project' && !prompt.snapshotId)throw new Error(codexText('这条旧排队消息仅保存了项目节选。请编辑后重新发送，以重新捕获完整项目。','This older queued message contains only excerpts. Edit and send it again to capture the complete project.'));
+      if(prompt.settings.contextMode==='project' && !prompt.snapshotId)throw new Error(codexText('此旧消息仅保存了项目节选。请复制问题、移除旧消息并重新提问，以读取完整项目。','This older queued message contains only excerpts. Copy the question, remove this entry and ask again to capture the complete project.'));
       if(prompt.providerId!==provider() || prompt.conversationId!==conversationId)throw new Error(codexText('排队消息属于其他对话，请检查后再发送。','The queued message belongs to another conversation. Review it before sending.'));
       if(prompt.snapshotId){
         const generation=codexGeneration;
         sourceGuard=guardProjectSnapshot(prompt.snapshotId,codexCacheMode(prompt.settings),()=>context.alive() && codexSending && generation===codexGeneration && !codexCancelled,error=>{
           cacheFailure();
           sourceRecoveryWarning=codexText('引导消息的项目缓存恢复未完成：','The steering message cache could not be restored: ')+codexError(error);
-          codexPanel.setStatus(sourceRecoveryWarning);
+          cacheFailureMessage=sourceRecoveryWarning;codexPanel.setStatus(sourceRecoveryWarning);
         });
         sourceGuards.add(sourceGuard);await sourceGuard.ensure();
       }
@@ -891,6 +980,7 @@ async function start() {
       await steerQuestion(item.prompt.question,item.prompt.selection,item.prompt.answerQuote,item.prompt,()=>{submitted=true;});
       promptQueue.finish(id);
     }catch(error){
+      if(error instanceof QueueConflict){promptQueue.release(id);promptQueue.pause();throw new Error(queueConflictNotice());}
       if(submitted && !(error instanceof AccessReviewRequired))promptQueue.finish(id,codexError(error));
       else{promptQueue.release(id);promptQueue.pause();}
       throw error;
@@ -907,7 +997,9 @@ async function start() {
         if(!item)break;publishQueue(false);
         try{await saveQueue();await sendCodexQuestion(item.prompt.question,item.prompt.selection,item.prompt.answerQuote,item.prompt);promptQueue.finish(item.id,codexCancelled?codexText('已停止，请检查此项后继续。','Stopped. Review this item before continuing.'):undefined);}
         catch(error){
-          if (error instanceof AccessReviewRequired) {
+          if(error instanceof QueueConflict){
+            promptQueue.release(item.id);promptQueue.pause();codexPanel.setStatus(queueConflictNotice());
+          } else if (error instanceof AccessReviewRequired) {
             // Nothing was dispatched. Keep this unsent item editable and
             // resumable under its original mode, even across page reloads.
             promptQueue.release(item.id);promptQueue.pause();codexPanel.setStatus(error.message);
@@ -918,8 +1010,43 @@ async function start() {
     }finally{queueDraining=false;}
   }
   let historyMetadata: { providerId?: string; store: ConversationMetadataStore } | undefined;
+  // Use a distinct native port for read-only browsing. A generating port
+  // cannot accept history requests and must never be closed for a preview.
+  const historyBrowser = new CodexClient(projectId, accountId, () => context.invalidate('extension-updated'));
+  context.signal.addEventListener('abort', () => historyBrowser.close(), { once: true });
+  async function browseHistory(op: 'history-list' | 'history-read', data: Parameters<CodexClient['request']>[1]) {
+    const source = provider();
+    const ready = () => context.alive() && codexReady && source === provider() && readOverleafAccount() === accountId;
+    const changed = codexText('项目或模型来源已变更，请重新打开历史记录。', 'The project or model source changed. Reopen history.');
+    if (!ready()) throw new Error(changed);
+    try {
+      // Anonymous sessions have no shared on-disk store. Keep using their
+      // original in-memory connection when idle instead of showing an empty
+      // archive from a fresh helper process.
+      const result = accountId
+        ? await historyBrowser.request(op, source ? { ...data, providerId: source } : data)
+        : await withCodexHistory(() => requestCodex(op, data));
+      if (!ready() || result.type !== 'history') throw new Error(changed);
+      return result;
+    } catch (error) {
+      if (error instanceof Error && /unknown (?:history )?request fields|unknown request operation/i.test(error.message))
+        throw new Error(codexText('正文搜索与只读预览需要新版本机连接程序，请更新后重试。', 'Update the local helper to search messages and preview conversations.'));
+      throw error;
+    }
+  }
   const codexPanel = mountCodexAssistant({
-    projectId, getSettings: () => ({...(model.codex || DEFAULT_CODEX_SETTINGS),activeAccessMode,busyMessageBehavior:model.codexBusyMessageBehavior,clickToCopy:!!model.codexClickToCopy,copyToast:!!model.codexCopyToast,askForTitle:!!model.codexAskForTitle,providerName:model.codexProviders?.find(p=>p.id===provider())?.name || (provider() ? 'API' : undefined)}), getIndex: () => model.index, context,
+    projectId, getSettings: () => ({...(model.codex || DEFAULT_CODEX_SETTINGS),activeAccessMode,busyMessageBehavior:model.codexBusyMessageBehavior,clickToCopy:!!model.codexClickToCopy,copyToast:!!model.codexCopyToast,askForTitle:!!model.codexAskForTitle,providerName:provider() === ANTIGRAVITY_PROVIDER_ID ? 'Antigravity' : model.codexProviders?.find(p=>p.id===provider())?.name || (provider() ? 'API' : undefined)}), getIndex: () => model.index, context,
+    getComposerState:()=>({settings:model.codex ?? DEFAULT_CODEX_SETTINGS,models:model.codexModels,
+      profile:model.codexProviders?.find(item=>item.id===provider()),snapshot:snapshotSummary,cacheFailureMessage}),
+    async onSaveComposer(previous,next) {
+      await prepareCodexSettings('view');
+      if(!codexReady || !context.alive() || JSON.stringify(model.codex)!==JSON.stringify(previous)){
+        throw new Error(codexText('项目设置已更新，请核对后重新选择。','Project settings changed. Check them and select again.'));
+      }
+      await saveCodex(next);
+      ui.refreshForm();
+    },
+    onSyncProjectCache,
     onPositionChange:setCodexPosition,
     onVisibilityChange:open=>{historySync?.trigger();if(open && codexReady){cacheFreshness.refresh();refreshCacheNotice();void codexCatalogue.refresh();}},
     async onReconnect(){await codexCatalogue.refresh(true);historySync?.trigger();},
@@ -938,18 +1065,22 @@ async function start() {
       }
       return historyMetadata.store;
     },
-    async onListConversations(cursor) {
-      return withCodexHistory(async()=>{
-        const result=await requestCodex('history-list',{...(cursor?{cursor}:{}),limit:30});
-        return {conversations:result.conversations ?? [],nextCursor:result.nextCursor};
-      });
+    async onListConversations(cursor, historyQuery) {
+      const result = await browseHistory('history-list', { ...(cursor ? {cursor} : {}), limit: 30, ...(historyQuery ? {historyQuery} : {}) });
+      return { conversations: result.conversations ?? [], nextCursor: result.nextCursor };
+    },
+    onCloseHistory() { historyBrowser.close(); },
+    async onReadConversation(conversationId, cursor) {
+      const result = await browseHistory('history-read', { conversationId, ...(cursor ? {cursor} : {}), localOnly: true });
+      if (result.conversationId !== conversationId) throw new Error(codexText('对话已更改，请重新打开。', 'Conversation changed. Reopen it.'));
+      return { messages: result.messages ?? [], nextCursor: result.nextCursor };
     },
     async onSelectConversation(conversationId) {
       if(promptQueue.length || queuePreparing)throw new Error(codexText('请先处理或移除排队消息，再切换对话。','Finish or remove queued messages before switching conversations.'));
       await withCodexHistory(async()=>{
         const result=await requestCodex('history-select',{conversationId});
         if(!context.alive())return;
-        applyHistory(result);codexPanel.clearSelection();codexPanel.clearAnswerQuote();codexPanel.setStatus('');
+        applyHistory(result);codexPanel.setStatus('');
         await saveAssistantMessages(codexMessages).catch(()=>{});
       });
     },
@@ -957,12 +1088,14 @@ async function start() {
       if (provider()) return;
       if(/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(id))window.location.assign('codex://threads/'+id);
     },
-    async onLoadOlderMessages() {
+    async onLoadOlderMessages(purpose) {
       if(!activeConversationId || !historyCursor)return;
       const conversationId=activeConversationId,cursor=historyCursor;
       await withCodexHistory(async()=>{
-        const result=await requestCodex('history-read',{conversationId,cursor});
+        const result=await requestCodex('history-read',{conversationId,cursor,...(purpose==='search'?{localOnly:true}:{})});
         if(!context.alive() || conversationId!==activeConversationId)return;
+        if (result.type !== 'history' || result.conversationId !== conversationId || result.nextCursor === cursor)
+          throw new Error(codexText('对话已更改，请重新打开。', 'Conversation changed. Reopen it.'));
         const older=result.messages ?? [];codexMessages=[...older,...codexMessages];
         historyCursor=result.nextCursor;codexPanel.prependMessages(older);codexPanel.setHistoryPaging({hasOlder:!!historyCursor});
       });
@@ -971,6 +1104,25 @@ async function start() {
     onQueue: queueQuestion,
     onSteer: steerQuestion,
     onSteerQueued: steerQueuedQuestion,
+    onQueueEditing(id) {
+      if(id && queueSession && !queueSession.canEdit(id)){
+        codexPanel.setStatus(codexText('此消息可能已在另一页面发送。请先查看对话，确认后可移除这条记录。','This may already have been sent in another tab. Check the conversation before removing this entry.'));
+        return false;
+      }
+      const accepted = promptQueue.setEditing(id);
+      if (!id) void drainQueue();
+      return accepted;
+    },
+    async onEditQueued(id, question) {
+      const undo = promptQueue.edit(id, question);
+      try { await saveQueue(); }
+      catch(error) {
+        undo(); promptQueue.pause(); publishQueue(false);
+        if(error instanceof QueueConflict)throw new Error(queueConflictNotice());
+        throw new Error(codexText('修改未保存，队列已暂停。请重试。', 'Could not save the edit. Queue paused. Try again.'));
+      }
+      publishQueue(false);
+    },
     onRemoveQueued(id){const prompt=promptQueue.remove(id);publishQueue();return prompt;},
     onResumeQueue(){if(promptQueue.resume()){publishQueue();void drainQueue();}},
     onCancel() {
@@ -1009,8 +1161,30 @@ async function start() {
   window.addEventListener('focus',()=>{historySync?.trigger();codexCatalogue.resume();cacheFreshness.refresh();},{signal:context.signal});
   document.addEventListener('visibilitychange',()=>{historySync?.trigger();codexCatalogue.resume();cacheFreshness.refresh();},{signal:context.signal});
 
+  // Read the current value instead of applying out-of-order event payloads.
+  let sharedRead=0;
+  async function refreshSharedSettings(){
+    if(!context.alive() || !codexReady || codexSettingsWrite || codexSettingsWriteError || ui.hasPendingCodex?.())return;
+    const read=++sharedRead, previous=model.codex, revision=codexSettingsRevision;
+    try{
+      const latest=await loadCodexSettings(projectId,accountId);
+      if(read!==sharedRead || !context.alive() || !previous || previous!==model.codex || revision!==codexSettingsRevision ||
+        ui.hasPendingCodex?.() || JSON.stringify(latest)===JSON.stringify(previous))return;
+      if(latest.providerId!==previous.providerId || latest.enabled!==previous.enabled){
+        codexPanel.setStatus(codexText('另一页面更改了模型来源或启用状态。请保留草稿并刷新。','Another tab changed the model source or enabled state. Keep your draft and refresh.'));
+        return;
+      }
+      model.codex=latest;refreshCacheNotice();codexPanel.update();ui.reconcileCodex(previous,latest);ui.update();
+      noteSharedChanges(previous,latest,'observe');
+    }catch{ /* A send still requires a successful, current storage read. */ }
+  }
+  window.addEventListener('focus',()=>void refreshSharedSettings(),{signal:context.signal});
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshSharedSettings();},{signal:context.signal});
   const historyKey = () => codexStorageKey(projectId, accountId, provider()) + ':messages';
   const historyChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+    const cleared=changes[codexStorageKey(projectId,accountId)+':cache-cleared']?.newValue;
+    if(area==='local' && context.alive() && typeof cleared==='number' && snapshotSummary && snapshotSummary.syncedAt<=cleared)forgetCacheSummary();
+    if(area==='local' && (changes[codexStorageKey(projectId,accountId)+':settings'] || (accountId && changes['codex-defaults:'+accountId])))void refreshSharedSettings();
     if (!accountId || !codexReady || codexSending || codexHistoryBusy || !context.alive() || area !== 'local' || !changes[historyKey()]) return;
     if(nativeHistoryLoaded){historySync?.trigger();return;}
     const generation=codexGeneration,conversationId=activeConversationId;
@@ -1044,13 +1218,20 @@ async function start() {
       // Supplement indexed project macros and supported package commands from
       // the enabled preview sources, not the unfiltered completion index.
       const commands = new Set([...tex.matchAll(/\\([A-Za-z@]+)/g)].map(match => match[1]));
-      const usesMacro = previewIndex.macros.some(macro => commands.has(macro.name.replace(/^\\/, '')));
-      const usesPackage = previewIndex.commands.some(command => command.source.startsWith('package:')
-        && command.preview === 'supported' && commands.has(command.name.replace(/^\\/, '')));
-      if (!usesMacro && !usesPackage) return { svg: '', diagnostics: [] };
+      const hasEnhancement = () => previewIndex.macros.some(macro => commands.has(macro.name.replace(/^\\/, '')))
+        || previewIndex.commands.some(command => command.source.startsWith('package:')
+          && command.preview === 'supported' && commands.has(command.name.replace(/^\\/, '')));
+      if (!hasEnhancement()) return { svg: '', diagnostics: [] };
       const engine = await loadRenderer();
-      return engine.renderFormula(tex, previewIndex, display);
+      const result=await engine.renderFormula(tex, previewIndex, display, {tolerant:true});
+      // Avoid replacing a native widget with only red placeholders.
+      if(result.unresolvedCommands?.length){
+        for(const name of result.unresolvedCommands)commands.delete(name);
+        if(!hasEnhancement())return {svg:'',diagnostics:[]};
+      }
+      return result;
     },
+    diagnose: (body,result)=>attachFormulaDiagnostics(body,result,previewIndex,model.index,getLocale()),
   });
 
   function configureEditor(refreshVisual = true) {
@@ -1140,7 +1321,7 @@ async function start() {
     if(!result.svg&&!result.dataUrl){
       body.append(...createSourceBody(result.fallbackText??currentFormula?.tex??'',true).childNodes);
     }
-    if(result.diagnostics.length)body.title=getLocale()==='en'?'Red input is incomplete or unavailable in this preview. Details are in Extension settings.':'红色内容尚未完成或无法在当前预览中识别；详情可在 Extension 设置中查看。';
+    if(result.diagnostics.length)attachFormulaDiagnostics(body,result,previewIndex,model.index,getLocale());
     else if(result.draft&&model.settings.previewEngine==='tex')body.title=getLocale()==='en'?'Instant MathJax draft; the TeX result replaces it when ready.':'即时 MathJax 草稿；TeX 结果完成后会替换它。';
     return body;
   }
@@ -1407,12 +1588,10 @@ async function start() {
     configureEditor();
     window.dispatchEvent(new Event('opt:request-document'));
     window.dispatchEvent(new Event('opt:request-selection'));
-    if(accountId && typeof chrome.runtime.sendMessage==='function'){
+    if(queueSession){
       try{
-        const result=await chrome.runtime.sendMessage({type:'opt:codex-queue',projectId,accountId,action:'read'});
-        if(!result?.ok || typeof result.revision!=='string')throw new Error('Queue unavailable');
-        queueRevision=result.revision;promptQueue.restore(result.items);publishQueue(false);
-        if(typeof result.cacheError==='string')codexPanel.setStatus(codexText('已恢复排队消息并暂停发送，但源码保护暂不可用。请先检查本机连接；缺失的旧版本须重新捕获，原消息未删除。','Saved queued messages were restored and paused, but source protection is unavailable. Check the local connection; missing historical versions must be recaptured. The original queue remains saved.')+' '+result.cacheError);
+        const cacheError=await queueSession.restore(promptQueue);publishQueue(false);
+        if(typeof cacheError==='string')codexPanel.setStatus(codexText('已恢复排队消息并暂停发送，但源码保护暂不可用。请先检查本机连接；缺失的旧版本须重新捕获，原消息未删除。','Saved queued messages were restored and paused, but source protection is unavailable. Check the local connection; missing historical versions must be recaptured. The original queue remains saved.')+' '+cacheError);
       }catch{codexPanel.setStatus(codexText('暂时无法读取排队消息，刷新前请保留草稿。','Queued messages could not be read. Keep your draft before refreshing.'));}
     }
     codexReady = true;

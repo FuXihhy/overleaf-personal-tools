@@ -1,6 +1,6 @@
 # 安装、更新与卸载
 
-先选择需要的功能，再安装对应组件。补全、MathJax 与 Overleaf 云端预览只需浏览器扩展；Codex／自备 API 问答需要 Codex/API helper；本机 TeX 另需 TeX helper 和 TeX Live。两个 helper 分别安装，互不替代。
+先选择需要的功能，再安装对应组件。补全、MathJax 与 Overleaf 云端预览只需浏览器扩展；Codex、Antigravity 或自备 API 问答需要 Codex/API helper；本机 TeX 另需 TeX helper 和 TeX Live。两个 helper 分别安装，互不替代。
 
 以下命令均在**源码根目录**执行。目录应保留在固定位置；Chrome 会持续从你选择的扩展目录读取文件。不要混用旧版预构建扩展和新版 helper。
 
@@ -33,7 +33,7 @@ pnpm build
 
 固定扩展 ID 应为 `pffppbkokpnfafpechmlambifflkmbbn`。`manifest.json` 中的 `key` 是用于稳定该 ID 的**公钥**，不是用户凭据；不要删除它。helper 的注册只允许此扩展来源。
 
-刷新 Overleaf 项目页或由 Chrome 承载的 Overleaf 独立窗口，进入 **Settings → Extension**。应出现 **LaTeX Preview** 与 **Codex Assistant** 两个子项；助手面板入口在左侧原有 AI assistant 下方。独立窗口必须使用安装扩展的同一个 Chrome 用户配置。
+刷新 Overleaf 项目页或由 Chrome 承载的 Overleaf 独立窗口，进入 **Settings → Extension**。应出现 **LaTeX Tools** 与 **Codex Assistant** 两个子项；助手面板入口在左侧原有 AI assistant 下方。独立窗口必须使用安装扩展的同一个 Chrome 用户配置。
 
 ## 2. macOS 本机连接
 
@@ -57,7 +57,7 @@ pnpm build
 
 这会保留已有绑定。首次安装且没有绑定时，只读模式使用助手私有目录，完整 Codex 使用单独的项目工作目录。安装器会注册专用 Chrome host 和只读 `overleaf_project` MCP reader。首次安装或 reader 更新后，正常退出并重新打开一次 Codex，再在 Chrome 重新加载扩展并刷新 Overleaf。
 
-### 只使用自己的 API
+### 只使用 Antigravity 或自己的 API
 
 ```sh
 /usr/bin/python3 native/install_codex.py --install --api-only
@@ -73,7 +73,7 @@ macOS helper 通过 `/Library/TeX/texbin` 识别 `/usr/local/texlive` 下的系�
 /usr/bin/python3 native/install.py --install
 ```
 
-在 **LaTeX Preview** 选择 **TeX → Local / 本机**，选择实际可用的 pdfLaTeX、XeLaTeX 或 LuaLaTeX，点击检查本机连接，再预览合成公式。缺少沙盒或兼容 TeX 时会报错，不退回无沙盒编译；个人 `~/texmf`、用户字体和项目二进制资源不在当前预览范围内。详见 [本机 TeX 的隔离与限制](native-backend.md)。
+在 **LaTeX Tools** 选择 **TeX → Local / 本机**，选择实际可用的 pdfLaTeX、XeLaTeX 或 LuaLaTeX，点击检查本机连接，再预览合成公式。缺少沙盒或兼容 TeX 时会报错，不退回无沙盒编译；个人 `~/texmf`、用户字体和项目二进制资源不在当前预览范围内。详见 [本机 TeX 的隔离与限制](native-backend.md)。
 
 不带 `--install` 或 `--uninstall` 运行任一安装器，只显示准备信息，不修改文件。Mac 注册位置与数据目录见[数据与权限](privacy.md#本机位置与保留规则)。
 
@@ -87,7 +87,7 @@ python -X utf8 scripts/windows-acceptance.py --setup --workspace 'C:\path\to\Ove
 
 脚本安装锁定的 JavaScript 依赖、构建 `dist`、注册两个本机 host，并检查安装副本与 Codex 后台健康。默认不配置 TeX 权限、不发送模型请求、不替你操作 Chrome。之后仍须按第 1 节加载 `dist` 并完成首次真实检查。
 
-只使用自备 API 时：
+只使用 Antigravity 或自备 API 时：
 
 ```powershell
 python -X utf8 scripts/windows-acceptance.py --setup --api-only
@@ -121,6 +121,10 @@ Windows 使用 AppContainer + Job Object 隔离编译，安装位置和详细机
 
 ## 4. 首次设置与实际检查
 
+**Antigravity 用户**请按 [Google 安装说明](https://antigravity.google/docs/cli/installation/)安装官方 CLI，本次在 macOS 使用 1.6.4 验收。桌面应用和 CLI 分开分发。运行 `agy login --status`，未登录时用 `agy login` 完成登录，再用 `agy models` 检查模型列表。已有本机助手的用户按第 5 节更新，无需另建 API 连接。
+
+在 Overleaf 选择 **Settings → Extension → Codex Assistant → Model source → Antigravity**，点 **Check connection**，选择下方的模型。先用没有保密内容的选区验证回答。请留意[发送范围和历史保留](usage.md#antigravity)。
+
 打开 **Settings → Extension → Codex Assistant**，查看本机后台检查结果。它检查登录、模型目录和项目 reader 等能力，**不等于已经完成模型推理、项目同步或桌面连接**。源码错误会单独保留，重新检查后台不能清除源码问题。
 
 使用 API 时点击 **Manage API connections / 管理 API 连接**，在扩展专用设置页新建连接，填写服务地址、模型和自己的密钥。保存后可检查 `/models`；成功读取目录仍需用实际问答确认模型。返回项目设置刷新连接列表，选择 **Model source / 模型来源** 和模型；项目设置自动保存。更换服务地址要新建连接；编辑现有连接时空密钥保留原值。
@@ -134,6 +138,10 @@ Windows 使用 AppContainer + Job Object 隔离编译，安装位置和详细机
 首次测试会按所选 Codex／API 服务产生模型用量。完整的引用、排队、桌面续聊和缓存检查见[验收矩阵](../acceptance/README.md#可选功能与完整交互检查)。未做的项记为未测。
 
 ## 5. 更新
+
+从 0.12.33 至 0.12.35 更新到 0.12.36 只需重新加载扩展并刷新项目页面，已有本机助手继续使用。更新前请保存未发出的草稿。
+
+从早于 0.12.33 的版本升级时请同时更新扩展和 Codex/API 本机助手，以使用历史正文搜索和生成期间的只读预览。无需重新配置已有的 API 密钥。
 
 0.12.27 的三种访问模式需要同时更新扩展和 Codex 本机助手。从 0.12.26 升级无需重新注册项目读取器或重启 Codex。原有项目首次升级保持「仅限项目」。详见[访问模式](usage.md#访问模式)。
 

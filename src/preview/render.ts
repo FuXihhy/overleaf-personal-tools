@@ -8,9 +8,8 @@ import { MapHandler } from 'mathjax-full/js/input/tex/MapHandler.js';
 import { CommandMap } from 'mathjax-full/js/input/tex/SymbolMap.js';
 import { Macro } from 'mathjax-full/js/input/tex/Symbol.js';
 import type { ParseMethod } from 'mathjax-full/js/input/tex/Types.js';
-import TexError from 'mathjax-full/js/input/tex/TexError.js';
 import type TexParser from 'mathjax-full/js/input/tex/TexParser.js';
-import PhysicsMethods from 'mathjax-full/js/input/tex/physics/PhysicsMethods.js';
+import { AmsMethods } from 'mathjax-full/js/input/tex/ams/AmsMethods.js';
 import 'mathjax-full/js/input/tex/ams/AmsConfiguration.js';
 import 'mathjax-full/js/input/tex/newcommand/NewcommandConfiguration.js';
 import 'mathjax-full/js/input/tex/configmacros/ConfigMacrosConfiguration.js';
@@ -21,6 +20,8 @@ import 'mathjax-full/js/input/tex/braket/BraketConfiguration.js';
 import 'mathjax-full/js/input/tex/cancel/CancelConfiguration.js';
 import type { MacroDefinition, ProjectIndex } from '../core/types';
 import { hasQtyConflict, packageNames, PACKAGE_CATALOG } from '../packages';
+import { extensibleRelations } from '../packages/extensible';
+import { PhysicsMethods, TexError } from './mathjax-interop';
 import { enablePartialSyntax } from './partial-syntax';
 
 export const RENDER_LIMITS = Object.freeze({ formula: 12_000, definitions: 48_000, macros: 512, expansions: 1_000, matrixDimension: 32,
@@ -40,7 +41,7 @@ export interface FormulaResult {
 const adaptor = liteAdaptor();
 RegisterHTMLHandler(adaptor);
 
-interface TolerantState { unresolved: Set<string>; diagnostics: string[]; characters: number }
+interface TolerantState { unresolved: Map<string, number>; diagnostics: string[]; characters: number }
 const TOLERANT_STATE = 'personal-tolerant';
 // Follow MathJax's bundled noundefined implementation, retaining the command
 // itself as a red mtext atom. Text nodes escape markup; arguments remain in the
@@ -52,13 +53,25 @@ const unresolvedCommand: ParseMethod = (parser, control) => {
     throw new TexError('PersonalPlaceholderLimit', '未知命令的预览占位文本超过长度限制');
   }
   if (state && !state.unresolved.has(name)) {
-    state.unresolved.add(name);
+    state.unresolved.set(name, state.unresolved.size);
     state.diagnostics.push(`未识别或暂不支持的命令：\\${name}`);
   }
   const text = parser.create('text', '\\' + name);
-  parser.Push(parser.create('node', 'mtext', [], { mathcolor: '#c62828' }, text));
+  // Link each repeated placeholder to its diagnostic without embedding user
+  // text, paths or markup in SVG attributes.
+  parser.Push(parser.create('node', 'mtext', [], { mathcolor: '#c62828',
+    'data-opt-missing': String(state?.unresolved.get(name) ?? -1) }, text));
 };
 Configuration.create(TOLERANT_STATE, { fallback: { macro: unresolvedCommand }, priority: 3 });
+
+// Use the same parser as \xrightarrow: it parses [below]{above} as math and
+// stretches the relation to fit the wider label. Keep each provider opt-in.
+for (const [provider, relations] of Object.entries(extensibleRelations)) {
+  const map = 'personal-' + provider;
+  new CommandMap(map, Object.fromEntries(Object.entries(relations).map(([command, symbol]) =>
+    [command, ['xArrow', symbol.codePointAt(0)!, 9, 9]])), AmsMethods);
+  Configuration.create(map, { handler: { macro: [map] }, priority: 4 });
+}
 
 function boundedSize(argument: string): void {
   const size = Number(argument);
@@ -67,13 +80,39 @@ function boundedSize(argument: string): void {
   }
 }
 
-// Physics' generated-matrix commands allocate arrays before maxBuffer can be
-// checked. Bound those dimensions at the parser boundary, including macro use.
-new CommandMap('personal-matrix-limits', {
+function hasCompleteArgument(parser: TexParser, name: string, next: '{' | '['): boolean {
+  // During typing leave unclosed groups to the normal partial-syntax handler.
+  // Probe with the TeX scanner so nested and escaped braces count correctly.
+  const start = parser.i;
+  try {
+    if (next === '{') parser.GetArgument(name);
+    else parser.GetBrackets(name);
+    return true;
+  } catch (error) {
+    if (error instanceof TexError && ['MissingCloseBrace', 'MissingCloseBracket', 'ExtraCloseLooking'].includes(error.id)) return false;
+    throw error;
+  } finally {
+    parser.i = start;
+  }
+}
+
+new CommandMap('personal-physics', {
+  Tr: 'opbraces', tr: 'opbraces', det: 'opbraces', Pr: 'opbraces',
+  // Generated matrices allocate before maxBuffer can be checked.
   imat: 'identity', identitymatrix: 'identity',
   xmat: 'repeated', xmatrix: 'repeated',
   dmat: 'diagonal', diagonalmatrix: 'diagonal', admat: ['diagonal', true], antidiagonalmatrix: ['diagonal', true],
 }, {
+  opbraces(parser: TexParser, control) {
+    // physics.sty uses \opbraces for these operators, but not \Trace or \trace.
+    // Even an empty group is a visible argument, including before a prime.
+    const next = parser.GetNext();
+    if ((next === '{' || next === '[') && (!parser.configuration.packageData.has(TOLERANT_STATE)
+      || hasCompleteArgument(parser, String(control), next))) {
+      return PhysicsMethods.Quantity(parser, control, '(', ')', false, String(control).slice(1));
+    }
+    return PhysicsMethods.Expression(parser, control, false);
+  },
   identity(parser: TexParser, control) {
     const name = control as string;
     const start = parser.i;
@@ -103,9 +142,9 @@ new CommandMap('personal-matrix-limits', {
     return PhysicsMethods.DiagonalMatrix(parser, name, anti);
   },
 });
-Configuration.create('personal-matrix-limits', {
+Configuration.create('personal-physics', {
   // configmacros (3) must retain precedence over our package fallback (4).
-  handler: { macro: ['personal-matrix-limits'] }, priority: 4,
+  handler: { macro: ['personal-physics'] }, priority: 4,
 });
 
 type ConfigMacro = string | [string, number] | [string, number, string];
@@ -221,8 +260,8 @@ function reachableMacros(tex: string, macros: MacroDefinition[]): { used: Set<st
 export async function renderFormula(tex: string, index: ProjectIndex, display: boolean, options: FormulaRenderOptions = {}): Promise<FormulaResult> {
   index = orderedPreviewIndex(index);
   const diagnostics: string[] = [];
-  const unresolved = new Set<string>();
-  const metadata = () => options.tolerant ? { unresolvedCommands: [...unresolved] } : {};
+  const unresolved = new Map<string, number>();
+  const metadata = () => options.tolerant ? { unresolvedCommands: [...unresolved.keys()] } : {};
   const failed = (message: string, incomplete = false): FormulaResult => ({
     svg: '', diagnostics: [...new Set([...diagnostics, message])], ...metadata(),
     ...(options.tolerant && incomplete ? { fallbackText: tex } : {}),
@@ -247,10 +286,11 @@ export async function renderFormula(tex: string, index: ProjectIndex, display: b
   const packages = ['base', 'ams', 'newcommand', 'boldsymbol'];
   // AMS is the normal baseline for math previews. Other packages are opt-in;
   // in particular, physics must not silently redefine a project's commands.
-  for (const name of index.packages.map(pkg => pkg.name.replace(/\.sty$/i, '').trim())) {
-    if (['physics', 'mathtools', 'braket', 'cancel'].includes(name) && !packages.includes(name)) packages.push(name);
+  for (const name of names) {
+    if (Object.hasOwn(extensibleRelations, name)) packages.push('personal-' + name);
+    else if (['physics', 'mathtools', 'braket', 'cancel'].includes(name)) packages.push(name);
   }
-  if (names.has('physics')) packages.push('personal-matrix-limits');
+  if (names.has('physics')) packages.push('personal-physics');
   if (options.tolerant) packages.push(TOLERANT_STATE);
   // User macros are applied last and therefore override package definitions.
   packages.push('configmacros');

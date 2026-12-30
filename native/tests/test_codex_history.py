@@ -180,6 +180,31 @@ class HistoryHostTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(host.HostError): host.validate_request(bad)
         with self.assertRaises(host.HostError): host.validate_request(request(conversationId=THREAD))
 
+    def test_local_history_search_and_preview_cannot_select_or_call_the_model(self):
+        self.native.store.write(request(), OTHER)
+        self.native.store.record(request(), OTHER, 'a', 'assistant', '数学 Test_%' + 'x' * 1000)
+        self.native.store.write(request(), THREAD)
+        self.native.store.record(request(), THREAD, 'b', 'user', 'Does not match a wildcard')
+        with host.SessionStore(self.native.store.root).lock(request()):
+            self.native.handle(history('history-list', historyQuery='test_%'))
+            rows = self.messages.wait('history', 'history-list')['conversations']
+            matches = {row['id']: row['matchSnippet'] for row in rows if 'matchSnippet' in row}
+            self.assertEqual(list(matches), [OTHER])
+            self.assertIn('数学 Test_%', matches[OTHER])
+            self.assertLessEqual(len(matches[OTHER]), 202)
+            self.native.handle(history(conversationId=OTHER, localOnly=True))
+            page = self.messages.wait('history', 'history-read')
+            self.assertEqual(page['conversationId'], OTHER)
+            self.assertTrue(page['messages'][0]['text'].startswith('数学'))
+            self.assertEqual(self.native.store.read(request()), THREAD)
+            self.assertEqual(self.server.calls, [])
+        for invalid in (history(localOnly=True), history(localOnly=1, conversationId=OTHER),
+                        history('history-select', conversationId=OTHER, localOnly=True),
+                        history('history-list', historyQuery=' '), history('history-list', historyQuery='x'*129),
+                        history(historyQuery='abc'), request(localOnly=True), request(historyQuery='abc')):
+            with self.subTest(invalid=invalid), self.assertRaises(host.HostError):
+                host.validate_request(invalid)
+
     def test_expected_conversation_rejects_changed_active_before_any_rpc(self):
         self.native.store.write(request(), THREAD)
         for expected in (None, OTHER):

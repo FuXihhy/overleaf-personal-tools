@@ -1,6 +1,6 @@
 # Chrome Web Store preparation record
 
-Last updated: 2026-12-24
+Last updated: 2026-12-30
 
 ## Distribution status
 
@@ -24,6 +24,14 @@ Version 0.12.28 adds user-initiated copy buttons at both ends of assistant code 
 
 Version 0.12.29 lets users rename conversations and keep private notes in project history. These fields use existing local extension storage, keyed by Overleaf account, project, provider and conversation. Saving a blank field removes that override. The extension does not include the fields in model requests or send them to the native helper. No permissions were added.
 
+Version 0.12.31 adds an optional Antigravity connection via the separately installed official CLI. It uses existing native messaging permissions. The CLI manages login and can retain conversation records. Selecting Antigravity sends questions, preferences, quotes, recent turns and the selected context (including all project text in project mode) to that service upon submission.
+
+Version 0.12.36 (2026-12-30) supports labelled relations from extarrows and extpfeil, preserves physics operator delimiters and fixes bundled matrix previews. This release adds no permissions, storage or external requests.
+
+Version 0.12.35 (2026-12-30) adds a draggable question navigator to the conversation and read-only preview. Excerpts come from loaded questions in the page. Navigation adds no permissions, storage or external requests.
+
+Version 0.12.34 remembers reasoning preferences for each model and highlights matching messages in chat history. It also includes compact model, effort and Codex access controls. The last access mode returns when a user reselects Codex for that project. Search matches local chat history, titles and notes. Drafts stay in the open page. LaTeX Tools adds guidance for missing commands. Chrome permissions are unchanged.
+
 Version 0.12.30 displays the name in the assistant header and adds an optional naming prompt, off by default. The local helper includes the original title with history pages. A new custom name stays in the page until the first turn is accepted. The prompt preference and custom names use existing local storage. No new permissions or destinations are required.
 
 Version 0.12.27 adds optional Research and Full Codex access settings. Project only remains the default. Chrome permissions stay unchanged. The additional data flows below apply when the user chooses a broader mode or makes it their account default.
@@ -34,7 +42,7 @@ Version 0.12.27 adds optional Research and Full Codex access settings. Project o
 
 **Single purpose:** Assist manuscript work in Overleaf with project-aware command completion, formula preview, and explicitly requested manuscript questions within the editor.
 
-The extension integrates LaTeX Preview and Codex Assistant into Overleaf's existing settings. It supports the English and Chinese Overleaf sites, follows the site language/theme, and provides Code/LaTeX Visual interactions. Preview can use packaged MathJax, a dedicated Overleaf cloud workspace, or a separately installed sandboxed local TeX helper. Questions use a separately installed native helper with the user's existing Codex configuration or an explicitly selected compatible API connection.
+The extension integrates LaTeX Tools and Codex Assistant into Overleaf's existing settings. A question navigator lets readers preview prompts and jump between earlier exchanges with the mouse or keyboard. It supports the English and Chinese Overleaf sites, follows the site language/theme, and provides Code/LaTeX Visual interactions. Preview can use packaged MathJax, a dedicated Overleaf cloud workspace, or a separately installed sandboxed local TeX helper. Questions use a separately installed native helper with the user's existing Codex configuration, Antigravity CLI or a compatible API connection.
 
 Version 0.12.19 separates visible Codex progress from final answers with an accessible Completed disclosure, retained in local conversation history. It adds no permissions and does not request hidden reasoning.
 
@@ -84,6 +92,7 @@ Users can disable features, choose selection-only context, remove quotations/que
 
 ## Remaining work before any store submission
 
+- Refresh the assistant screenshot with a synthetic multi-turn conversation and the question preview open.
 - Verify the final listing, screenshots and distributable artwork for the submitted version.
 - Supply a publisher-approved public privacy contact and final privacy-policy URL; the repository data explanation is available, but no dashboard certification is inferred from it.
 - Confirm the current dashboard data-use declarations, distribution regions and publisher account details.

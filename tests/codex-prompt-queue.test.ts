@@ -5,6 +5,30 @@ const conversation='11111111-2222-3333-4444-555555555555';
 const provider='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const prompt=(question='First'):CapturedPrompt=>({question,files:[{path:'main.tex',content:'original source'}],settings:{...DEFAULT_CODEX_SETTINGS},note:'',conversationId:conversation});
 describe('bounded captured prompt queue',()=>{
+ it('holds the edited position, updates only the question and releases later prompts in order',()=>{
+  const queue=new PromptQueue(), a=queue.add(prompt()), b=queue.add(prompt('Second'));
+  expect(queue.setEditing(a)).toBe(true);
+  expect(queue.setEditing(b)).toBe(false);
+  expect(queue.begin(undefined,conversation)).toBeUndefined();
+  expect(queue.beginItem(a,undefined,conversation)).toBeUndefined();
+  expect(queue.remove(a)).toBeUndefined();
+  expect(()=>queue.edit(a,'  ')).toThrow();
+  const undo=queue.edit(a,'Revised');
+  expect(queue.items[0].prompt).toEqual(prompt('Revised'));
+  undo();expect(queue.items[0].prompt).toEqual(prompt());
+  queue.edit(a,'Revised again');queue.setEditing();
+  expect(queue.begin(undefined,conversation)?.prompt).toEqual(prompt('Revised again'));
+  expect(queue.setEditing(a)).toBe(false);
+  queue.finish(a);expect(queue.begin(undefined,conversation)?.id).toBe(b);
+ });
+ it('keeps an amended uncertain attempt paused until explicitly resumed',()=>{
+  const queue=new PromptQueue(),id=queue.add(prompt());
+  queue.begin(undefined,conversation);queue.finish(id,'Uncertain');
+  queue.setEditing(id);queue.edit(id,'Revised');queue.setEditing();
+  expect(queue.begin(undefined,conversation)).toBeUndefined();
+  expect(queue.resume()).toBe(true);
+  expect(queue.begin(undefined,conversation)?.prompt.question).toBe('Revised');
+ });
  it('stores immutable full-project references without putting source text in browser queue storage',()=>{
   const snapshotId='ab'.repeat(32),queue=new PromptQueue();
   const source:CapturedPrompt={...prompt(),files:[],snapshotId,sourceFileCount:2000,sourceTotalBytes:16*1024*1024};

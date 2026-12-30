@@ -130,6 +130,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual((method, path), ('POST', '/v1/chat/completions'))
         self.assertEqual(payload['model'], 'profile-model')
         self.assertTrue(payload['stream'])
+        self.assertNotIn('reasoning_effort', payload)
         self.assertNotIn('tools', payload)
         self.assertTrue(raw.closed)
 
@@ -208,6 +209,27 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(api.models(), [{'id': 'good/model', 'displayName': 'good/model', 'efforts': []}])
         self.assertEqual(raw.calls[0][0:2], ('GET', '/v1/models'))
         self.assertIsNone(raw.calls[0][2]['body'])
+
+    def test_effort_discovery_filters_unknown_values_and_checks_the_actual_host(self):
+        data = [{'id': 'a', 'supported_reasoning_efforts': ['max', 'high', 'unknown', {}, 'high']},
+                {'id': 'b', 'reasoning_efforts': ['medium', 'low']}, {'id': 'c', 'efforts': ['none']},
+                {'id': 'deepseek-fake', 'efforts': 'high'}]
+        for host_name, expected in [('api.deepseek.com', [['none', 'low', 'high', 'max']] * 4),
+                                    ('api.deepseek.com.example.invalid', [['high', 'max'], ['low', 'medium'], ['none'], []])]:
+            with self.subTest(host=host_name):
+                api, _ = self.transport(Response(json.dumps({'data': data}).encode(), content_type='application/json'))
+                api.profile = dict(self.profile, baseUrl='https://' + host_name + '/v1')
+                self.assertEqual([model['efforts'] for model in api.models()], expected)
+
+    def test_rejected_effort_never_retries_at_a_different_level(self):
+        for tools in (None, [{'type': 'function'}]):
+            api, raw = self.transport(Response(b'DO_NOT_LEAK private response', status=400))
+            api.profile = dict(self.profile, reasoning_effort='max')
+            with self.assertRaisesRegex(APIError, 'reasoning_effort') as error:
+                api.stream([], self.fail, tools)
+            self.assertNotIn('DO_NOT_LEAK', str(error.exception))
+            self.assertEqual(len(raw.calls), 1)
+            self.assertEqual(json.loads(raw.calls[0][2]['body'])['reasoning_effort'], 'max')
 
     def test_tools_truncation_and_oversize_are_errors(self):
         for value, pattern in [(chunk(tool_calls=[{'id': 'x'}]), 'tool call'), (chunk(reason='length'), 'truncated')]:
@@ -375,6 +397,73 @@ class BackendTests(unittest.TestCase):
         self.backend.ask(result)
         return result
     def store(self): return self.backend.store_for(request(providerId=self.profile['id']))
+
+    def test_effort_must_be_explicit_valid_and_bound_to_the_selected_api(self):
+        provider = self.profile['id']
+        for value in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+            settings = {'providerId': provider, 'apiEffort': value, 'effort': 'ultra'}
+            req = host.validate_request(request(providerId=provider, settings=settings))
+            self.backend.ask(req)
+            self.assertEqual(self.created[-1].profile['reasoning_effort'], value)
+        self.ask(settings={'providerId': provider, 'effort': 'high'})
+        self.assertNotIn('reasoning_effort', self.created[-1].profile)
+        self.assertNotIn('reasoning_effort', self.profiles.get(provider))
+        for value in (None, 'default', '', 'ultra', 'MAX', True, [], {}):
+            settings = {'providerId': provider, 'apiEffort': value}
+            with self.subTest(value=value), self.assertRaises(host.HostError):
+                host.validate_request(request(providerId=provider, settings=settings))
+            with self.assertRaises(api_provider.APIPreflightError):
+                self.ask(settings=settings)
+        for route, saved in [(None, None), (provider, None), (provider, str(uuid.uuid4())),
+                             (api_provider.ANTIGRAVITY_PROVIDER_ID, api_provider.ANTIGRAVITY_PROVIDER_ID)]:
+            settings = {'apiEffort': 'high'}
+            if saved:
+                settings['providerId'] = saved
+            with self.subTest(route=route, saved=saved), self.assertRaises(host.HostError):
+                host.validate_request(request(providerId=route, settings=settings))
+        self.assertEqual(len(self.created), 8)
+
+    def test_deepseek_aliases_are_rejected_before_saving_or_sending(self):
+        self.profile = self.profiles.save({'name': 'Test', 'baseUrl': 'https://api.deepseek.com/v1',
+                                          'model': 'synthetic', 'apiKey': 'not-a-real-key'})
+        for effort in ('minimal', 'medium', 'xhigh'):
+            with self.assertRaisesRegex(api_provider.APIPreflightError, 'DeepSeek'):
+                self.ask(settings={'providerId': self.profile['id'], 'apiEffort': effort})
+        self.assertEqual(self.created, [])
+        self.assertEqual(self.host.events, [])
+        for effort in ('none', 'low', 'high', 'max'):
+            self.ask(settings={'providerId': self.profile['id'], 'apiEffort': effort})
+            self.assertEqual(self.created[-1].profile['reasoning_effort'], effort)
+
+    def test_input_limit_includes_explicit_effort_before_connecting(self):
+        messages = [{'role': 'user', 'content': '短问题'}]
+        payload = {'model': 'configured-model', 'messages': messages, 'stream': True}
+        limit = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        with mock.patch.object(self.backend, '_messages', return_value=messages), mock.patch.object(api_provider, 'MAX_INPUT', limit):
+            self.ask()
+            with self.assertRaisesRegex(APIError, 'context budget'):
+                self.ask(settings={'providerId': self.profile['id'], 'apiEffort': 'max'})
+        self.assertEqual(len(self.created), 1)
+
+    def test_effort_is_preserved_on_tool_continuations_and_the_reserved_final_post(self):
+        self.host.project_context = SimpleNamespace(get=mock.Mock(return_value={}))
+        responses = iter([self.read_call(0), self.read_call(1), {'role': 'assistant', 'content': 'Review.'}])
+        def factory(profile, cancelled):
+            message = next(responses)
+            reason = 'tool_calls' if 'tool_calls' in message else 'stop'
+            body = json.dumps({'choices': [{'message': message, 'finish_reason': reason}]}).encode()
+            raw = Connection(Response(body, content_type='application/json'))
+            self.created.append(raw)
+            return APIConnection(profile, cancelled, connection_factory=lambda _: raw)
+        self.backend.connection_factory = factory
+        settings = {'providerId': self.profile['id'], 'apiModel': 'chosen-model', 'apiEffort': 'max',
+                    'effort': 'low', 'apiMaxReadRounds': 2}
+        with mock.patch('manuscript_mcp.call_tool', return_value={'content': [{'type': 'text', 'text': 'page'}]}):
+            self.ask(snapshotId='snapshot-1', settings=settings)
+        bodies = [json.loads(raw.calls[0][2]['body']) for raw in self.created]
+        self.assertEqual([v['tool_choice'] for v in bodies], ['auto', 'auto', 'none'])
+        self.assertEqual([v['reasoning_effort'] for v in bodies], ['max'] * 3)
+        self.assertEqual([v['model'] for v in bodies], ['chosen-model'] * 3)
 
     def test_api_context_and_complete_prior_turns_persist_across_restart(self):
         first=self.ask(question='First', answerQuote={'text':'Prior answer \\(q\\)'})

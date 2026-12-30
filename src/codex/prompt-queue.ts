@@ -21,6 +21,7 @@ const bytes=(value:unknown)=>new TextEncoder().encode(JSON.stringify(value)).byt
 const MAX_BYTES=1_048_576;
 export class PromptQueue {
   private entries: QueuedPrompt[] = [];
+  private editing?: string;
   paused = false;
   get items(): readonly QueuedPrompt[] { return this.entries; }
   get length() { return this.entries.length; }
@@ -32,6 +33,26 @@ export class PromptQueue {
   bindConversation(providerId: string | undefined, conversationId: string) {
     for (const item of this.entries) if (item.prompt.providerId === providerId && !item.prompt.conversationId) item.prompt.conversationId = conversationId;
   }
+  /** Hold the original slot during editing. Earlier entries can still drain. */
+  setEditing(id?: string) {
+    if (id && (this.editing || !this.entries.some(entry => entry.id === id && entry.state !== 'sending'))) return false;
+    this.editing = id;
+    return true;
+  }
+  edit(id: string, question: string) {
+    const item = this.entries.find(entry => entry.id === id);
+    if (!item || id !== this.editing || item.state === 'sending' || !question.trim() || question.length > 16000)
+      throw new Error('This queued message cannot be edited.');
+    const next = { ...item.prompt, question: question.trim() };
+    if (bytes(this.entries.map(entry => entry === item ? { ...entry, prompt: next } : entry)) > MAX_BYTES)
+      throw new Error('The message queue is full. Shorten your edit.');
+    const previous = { ...item };
+    item.prompt = next;
+    // Editing an uncertain submission does not resume it. The user must
+    // explicitly press Resume after reviewing the amended question.
+    if (item.state === 'failed') { this.paused = true; item.state = 'queued'; delete item.error; }
+    return () => { Object.assign(item, previous); };
+  }
   begin(providerId: string | undefined, conversationId: string | undefined) {
     const item = this.entries[0];
     if (this.paused || !item || item.state !== 'queued') return;
@@ -40,7 +61,7 @@ export class PromptQueue {
   /** Explicit promotion may select a later item, but never resend an uncertain one. */
   beginItem(id: string, providerId: string | undefined, conversationId: string | undefined) {
     const item = this.entries.find(entry => entry.id === id);
-    if (!item || item.state !== 'queued' || this.entries.some(entry => entry.state === 'sending')) return;
+    if (!item || id === this.editing || item.state !== 'queued' || this.entries.some(entry => entry.state === 'sending')) return;
     if (item.prompt.providerId !== providerId || item.prompt.conversationId !== conversationId) {
       this.paused = true;
       throw new Error('The queued message belongs to another conversation. Review or remove it before continuing.');
@@ -57,7 +78,7 @@ export class PromptQueue {
     else this.entries = this.entries.filter(entry => entry.id !== id);
   }
   remove(id: string): CapturedPrompt | undefined {
-    const item = this.entries.find(entry => entry.id === id); if (!item || item.state === 'sending') return;
+    const item = this.entries.find(entry => entry.id === id); if (!item || id === this.editing || item.state === 'sending') return;
     this.entries = this.entries.filter(entry => entry.id !== id); return structuredClone(item.prompt);
   }
   snapshot() { return structuredClone(this.entries); }

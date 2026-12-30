@@ -11,9 +11,11 @@
 ## 能做什么
 
 - **项目命令补全**：读取主文件、宏包和自定义宏，在 Overleaf 原有补全列表中显示来源与参数模板，选择后插入，可正常撤销。
-- **LaTeX Preview**：在 Code 和 LaTeX Visual 编辑中预览公式。MathJax 即时显示；TeX 模式使用 Overleaf 云端或本机 TeX Live 编译，停顿后替换即时草稿。
-- **Codex Assistant**：对选区、附近正文或完整项目提问，支持文稿与回答引用、流式回答、历史、排队、支持条件下的引导，以及保留 LaTeX 的复制。可使用本机 Codex 登录，也可使用自己的 DeepSeek／兼容 API。
+- **LaTeX Tools**：在 Code 和 LaTeX Visual 编辑中预览公式。MathJax 即时显示；TeX 模式使用 Overleaf 云端或本机 TeX Live 编译，停顿后替换即时草稿。
+- **Codex Assistant**：对选区、附近正文或完整项目提问，支持文稿与回答引用、流式回答、历史、排队、支持条件下的引导，以及保留 LaTeX 的复制。默认使用本机 Codex，也可选择 Antigravity 或自己的 DeepSeek／兼容 API。
 - **项目缓存控制**：普通上下文、按需缓存、本地保留三种模式，提供版本与空间检查和显式源码清理。聊天记录与源码缓存分别管理。
+
+可在输入框下直接选择模型、思考强度和 Codex 访问模式。每个项目分别记住各来源的选项。历史搜索支持标题、备注与已保存的问答正文。将鼠标悬停在对话右侧的短线上可以预览问题，点击或拖动即可跳转。
 
 扩展提供阅读、预览和问答，不自动把模型回答写回 Overleaf。采纳建议前，请自行检查并编辑文稿。
 
@@ -24,6 +26,7 @@
 | 命令补全、MathJax | 必需 | 不需要 | Chrome 145+、已登录 Overleaf 项目 |
 | Overleaf 云端 TeX | 必需 | 不需要 | 专用云端预览项目及账号编译资源 |
 | Codex 问答 | 必需 | Codex/API helper | 本机可用且已登录的 Codex |
+| Antigravity 问答 | 必需 | Codex/API helper | 本机已登录的 [Antigravity CLI](https://antigravity.google/docs/cli/installation/)（agy），无需自备 API 密钥 |
 | 自备 API 问答 | 必需 | Codex/API helper | 自己的 API 地址、模型和密钥；无需 Codex |
 | 本机 TeX | 必需 | TeX helper | TeX Live；macOS 沙盒或 Windows AppContainer |
 
@@ -35,18 +38,18 @@
 
 1. 从 [Releases](https://github.com/FuXihhy/overleaf-personal-tools/releases) 获取所需版本，或获取仓库源码后运行 `pnpm install --frozen-lockfile` 和 `pnpm build`。源码构建需要 Node.js 22+、pnpm。
 2. 在 Chrome 打开 `chrome://extensions`，开启开发者模式，选择“加载已解压的扩展程序”。预构建 ZIP 选择含 `manifest.json` 的解压目录；源码构建选择 `dist`。
-3. 刷新 Overleaf 项目页，进入 **Settings → Extension**，选择 **LaTeX Preview** 或 **Codex Assistant**。需要本机功能时继续按 [macOS / Windows 安装步骤](docs/installation.md)操作。
+3. 刷新 Overleaf 项目页，进入 **Settings → Extension**，选择 **LaTeX Tools** 或 **Codex Assistant**。需要本机功能时继续按 [macOS / Windows 安装步骤](docs/installation.md)操作。
 4. 用[随仓库提供的合成项目](acceptance/project)完成首次检查。看到“后台已检查”只说明后台健康；实际问答、源码读取、停止后历史保留和公式预览需分别验证。
 
 更新时保留未发送草稿，等待当前回答结束，更新扩展与需要更新的 helper，再在 Chrome 重新加载扩展并刷新项目页。无需通过卸载扩展来更新。首次注册或更新 Codex 项目 reader 后，还需正常退出并重新打开 Codex。
 
 ## 数据与边界
 
-补全和 MathJax 在浏览器内处理。云端 TeX 将公式、导言区及所需文本依赖同步到账号下的专用 Overleaf 预览项目；助手仅在你发送或继续队列时，把问题和选定上下文交给所选 Codex 服务或 API。所谓“本机连接”不表示模型离线运行。
+补全和 MathJax 在浏览器内处理。云端 TeX 将公式、导言区及所需文本依赖同步到账号下的专用 Overleaf 预览项目；助手仅在你发送或继续队列时，把问题和选定上下文交给所选的 Codex、Antigravity 或 API 服务。所谓“本机连接”不表示模型离线运行。
 
 API 密钥由本机 helper 保存在权限受限的文件中，不写入 Overleaf 页面或 Chrome storage；它不是系统凭据保险库。API 聊天与 Codex 聊天分开，API 历史不会出现在 Codex 桌面。源码缓存、聊天、API 配置、云端预览项目各有自己的保留规则，卸载不等于清空全部数据，详见[数据与权限](docs/privacy.md)。
 
-本工具依赖 Overleaf 编辑器和部分 Codex Desktop 内部接口，网站或桌面更新可能影响兼容性。MathJax 不执行任意 TeX；TeX 单公式预览也不能完整重现正文状态、外部工具或所有二进制资源。完整项目上下文当前限于文本文件，上限为 2,000 个文件、单文件 2 MiB、合计 16 MiB。遇到不完整或无法验证的源码，不会把节选冒充完整项目。
+本工具依赖 Overleaf 编辑器和部分 Codex Desktop 内部接口，网站或桌面更新可能影响兼容性。MathJax 不执行任意 TeX；TeX 单公式预览也不能完整重现正文状态、外部工具或所有二进制资源。Antigravity 会按所选上下文一次发送本轮文本，含近期对话的请求上限约 1.4 MB，详见[使用说明](docs/usage.md#antigravity)。项目缓存当前限于文本文件，上限为 2,000 个文件、单文件 2 MiB、合计 16 MiB。遇到不完整或无法验证的源码，不会把节选冒充完整项目。
 
 Codex 的[访问模式](docs/usage.md#访问模式)默认仅限项目。联网研究允许查阅公开来源，搜索词可能发给搜索服务商。完整 Codex 沿用本机工具及权限，可能执行命令、修改文件或调用外部服务，请仅用于可信项目。
 

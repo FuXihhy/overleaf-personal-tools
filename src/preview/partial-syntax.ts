@@ -1,7 +1,7 @@
 import type ParseOptions from 'mathjax-full/js/input/tex/ParseOptions.js';
 import { OpenItem, SubsupItem } from 'mathjax-full/js/input/tex/base/BaseItems.js';
 import type { CheckType, StackItem, StackItemClass } from 'mathjax-full/js/input/tex/StackItem.js';
-import TexError from 'mathjax-full/js/input/tex/TexError.js';
+import { TexError } from './mathjax-interop';
 
 const STATE = 'personal-partial-syntax';
 const OPEN_GROUP = 'personal-incomplete-group';

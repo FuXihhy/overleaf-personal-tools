@@ -130,7 +130,7 @@ export function createConversationActions(host: HTMLElement, hideTooltip?: () =>
   }
   host.addEventListener('scroll', closePopovers);
 
-  function attach(row: HTMLElement, choose: HTMLButtonElement, save: Save) {
+  function attach(row: HTMLElement, choose: HTMLButtonElement, save: Save, readOnly = false) {
     const t = labels[getLocale()], id = 'opt-codex-history-' + ++sequence;
     let title = '', note = '';
     const hint = document.createElement('div');
@@ -163,6 +163,10 @@ export function createConversationActions(host: HTMLElement, hideTooltip?: () =>
       choose.addEventListener('pointerenter', () => { closeHint(); hoverTimer = setTimeout(show, 300); });
       choose.addEventListener('pointerleave', leave); choose.onfocus = show; choose.onblur = leave;
       hint.addEventListener('pointerenter', () => clearTimeout(hoverTimer)); hint.addEventListener('pointerleave', leave);
+    }
+    if (readOnly) {
+      row.append(hint);
+      return (_name: string, value?: string) => { note = value || ''; };
     }
     const anchor = document.createElement('span'); anchor.className = 'opt-codex-menu-anchor';
     const trigger = button('⋯', 'opt-codex-icon-button opt-codex-history-actions');

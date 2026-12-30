@@ -1,6 +1,7 @@
 import type { MacroDefinition, PreviewSource, PreviewSourceSetting, ProjectIndex, Settings } from './types';
 
 export type ConfiguredPreviewSource = PreviewSource & { enabled: boolean };
+type PreviewPreferences = Pick<Settings, 'previewSources' | 'previewOrder'>;
 
 export function validPreviewSourceId(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > 520) return false;
@@ -35,8 +36,11 @@ export function getPreviewSources(index: ProjectIndex, settings: Pick<Settings, 
   return result;
 }
 
-/** Disabling a source alone must not regroup interleaved main/include declarations. */
-export function previewSourcesReordered(index: ProjectIndex, settings: Pick<Settings, 'previewSources'>): boolean {
+/** Explicit ranking groups declarations by source, even when its list happens
+ * to match discovery order. Only infer intent for projects saved before this
+ * choice existed. Disabling a source alone must preserve declaration order. */
+export function previewSourcesReordered(index: ProjectIndex, settings: PreviewPreferences): boolean {
+  if (settings.previewOrder) return settings.previewOrder === 'manual' && !!settings.previewSources?.length;
   const selected = getPreviewSources(index, settings).filter(source => source.enabled).map(source => source.id);
   const enabled = new Set(selected);
   const natural = (index.previewSources ?? []).filter(source => enabled.has(source.id)).map(source => source.id);
@@ -44,7 +48,7 @@ export function previewSourcesReordered(index: ProjectIndex, settings: Pick<Sett
 }
 
 /** Replay source definitions for preview only. Completion remains the original index. */
-export function applyPreviewSources(index: ProjectIndex, settings: Pick<Settings, 'previewSources'>): ProjectIndex {
+export function applyPreviewSources(index: ProjectIndex, settings: PreviewPreferences): ProjectIndex {
   if (!settings.previewSources?.length) return index;
   const sources = getPreviewSources(index, settings).filter(source => source.enabled);
   const reordered = previewSourcesReordered(index, settings);
