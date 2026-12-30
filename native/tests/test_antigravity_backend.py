@@ -166,7 +166,8 @@ class AntigravityBackendTests(unittest.TestCase):
         self.assertIsNone(self.backend.active_connection)
         self.connection.stream.assert_not_called()
         self.connection.close.assert_called_once_with()
-        self.assertEqual([e['type'] for e in self.host.events], ['done'])
+        self.assertEqual([e['type'] for e in self.host.events], ['error'])
+        self.assertTrue(self.host.events[0]['notAccepted'])
         self.assertTrue(self.host.events[0]['cancelled'])
         self.assertIsNone(self.backend.store_for(self.req).read(self.req))
 

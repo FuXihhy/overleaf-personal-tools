@@ -62,7 +62,9 @@ class Messages:
     def add(self, stream, value):
         with self.lock:
             self.values.append(value)
-    def wait(self, kind, identifier='ask-1', timeout=2):
+    # Terminal events follow the SQLite commit and lock release. Allow for
+    # slower Windows filesystem/ACL operations on a busy test runner.
+    def wait(self, kind, identifier='ask-1', timeout=5 if os.name == 'nt' else 2):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
@@ -386,7 +388,9 @@ class HostTests(unittest.TestCase):
     def test_busy_request_rejected_instead_of_silently_replacing(self):
         self.server.finish=False;self.native.handle(request());self.messages.wait('response')
         self.native.handle(request(id='second'))
-        self.assertIn('already answering',self.messages.wait('error','second')['message'])
+        error = self.messages.wait('error','second')
+        self.assertIn('already answering', error['message'])
+        self.assertTrue(error['notAccepted'])
     def test_reset_does_not_archive_or_delete_codex_thread(self):
         self.native.store.write(request(),THREAD)
         self.native.handle({'version':1,'id':'reset','op':'new-chat','projectId':PROJECT,'accountId':'account-one'})

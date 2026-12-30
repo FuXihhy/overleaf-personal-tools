@@ -2,3 +2,6 @@
 # survive its stripping step and become invalid syntax after injected imports.
 *.mjs text eol=lf
 *.sh text eol=lf
+
+# The build checks these files byte-for-byte against the published packages.
+licenses/*.txt text eol=lf

@@ -463,8 +463,12 @@ owner, copies a conversation, or resubmits a turn after uncertain delivery.
 
 The optional `conversationRoute` status checks only the active thread registered
 to this account and project in the extension's own history. The helper opens an
-existing, same-user Unix writer lock read-only and immediately releases any
+existing, same-user writer lock read-only and immediately releases any
 shared probe. It never creates a lock or opens Codex history for this check.
+On Windows 0.12.37, the helper checks only fixed local drives and uses a
+nonblocking shared byte-range lock. A missing named pipe before any IPC
+allows the same single resume retry as a missing Unix socket. A rejected
+peer, failed handshake or uncertain delivery never qualifies for that retry.
 Contention triggers bounded, read-only owner discovery without following or
 starting a turn. The status is advisory and scoped by `conversationId`.
 `unlocked` means no contention was observed, `desktop` means a compatible owner
@@ -860,6 +864,15 @@ can emit `notAccepted: true`. The page rolls back only pre-dispatch or explicitl
 rejected, unaccepted optimistic messages; partial output or a started event
 prevents rollback. Timeouts and unknown outcomes remain uncertain, never replayed.
 Existing historic ghost rows and Codex rollout logs are not rewritten.
+
+In 0.12.38 the original ask and its cancel request have separate outcomes.
+A cancel acknowledgement only confirms the stop signal. If preparation
+stopped before submission, the original request returns an error with
+`notAccepted: true`. A first question can be retried manually on the same
+empty conversation after the provider and conversation ID are checked.
+For local API history, writing the user entry is the conservative cutoff.
+Steering uses its own submission state and snapshot pin, independent of
+the main turn. A declined addition leaves the main answer running.
 
 Queued promotion persists a sending marker before steering. A turn that ends
 before dispatch returns the item to a paused queue. Missing/uncertain acknowledgement

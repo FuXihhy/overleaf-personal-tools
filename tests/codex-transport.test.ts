@@ -107,6 +107,20 @@ describe('Codex native broker', () => {
     expect(h.native[0].postMessage).toHaveBeenLastCalledWith({...steer,id:'retry'});
     h.stop();
   });
+  it('also pauses project-only asks and steering if access changed at the last handoff',async()=>{
+    const h=broker(),port=h.open();
+    const ask={...request(),accountId:ACCOUNT,settings:DEFAULT_CODEX_SETTINGS};
+    const steer={...ask,id:'steer',op:'steer',expectedConversationId:'00000000-0000-7000-8000-000000000001',expectedTurnId:'active'};
+    vi.stubGlobal('chrome',{storage:{local:{get:async()=>({[settingsKey]:elevated('full').settings})}}});
+    for (const message of [ask,steer]) {
+      port.receive(message);await flushBroker();
+      expect(port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({id:message.id,type:'error',notAccepted:true,errorCode:'access_unverified'}));
+    }
+    expect(h.native).toHaveLength(0);
+    port.receive({...request('check','status'),accountId:ACCOUNT});await flushBroker();
+    expect(h.native[0].postMessage).toHaveBeenCalledWith(expect.objectContaining({op:'status'}));
+    h.stop();
+  });
   it('does not forward an elevated request on unverified, revoked, mismatched or API settings',async()=>{
     const h=broker(),port=h.open(),ask=elevated('full');
     const read=vi.fn()
@@ -123,6 +137,50 @@ describe('Codex native broker', () => {
     expect(h.native).toHaveLength(0);
     const other=h.open();other.receive(request('ordinary'));
     expect(h.native[0].postMessage).toHaveBeenCalledExactlyOnceWith(request('ordinary'));
+    h.stop();
+  });
+  it.each(['disconnect','timeout','post failure'])('marks only an unposted follow-up on native %s',async failure=>{
+    vi.useFakeTimers();
+    const h=broker(),port=h.open();
+    const steer={...elevated(),id:'steer',op:'steer',expectedConversationId:'00000000-0000-7000-8000-000000000001',expectedTurnId:'active'};
+    let finish!:(result:unknown)=>void;
+    const read=vi.fn(()=>new Promise(done=>{finish=done;}));
+    vi.stubGlobal('chrome',{storage:{local:{get:read}}});
+    port.receive(request());port.receive(steer);
+    expect(read).toHaveBeenCalledOnce();
+    if(failure==='timeout')await vi.advanceTimersByTimeAsync(55_000);
+    else if(failure==='disconnect')h.native[0].disconnected();
+    else h.native[0].postMessage.mockImplementationOnce(()=>{throw new Error('Cannot post');});
+    finish({[settingsKey]:steer.settings});await flushBroker();
+    expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({id:'steer',type:'error',notAccepted:true}));
+    if(failure==='timeout'){
+      expect(h.native[0].disconnect).not.toHaveBeenCalled();
+      h.native[0].receive({id:'ask-1',type:'done',text:'Complete'});
+      expect(port.postMessage).toHaveBeenLastCalledWith({id:'ask-1',type:'done',text:'Complete'});
+    }else{
+      const askError=port.postMessage.mock.calls.find(([event])=>event.id==='ask-1')![0];
+      expect(askError.type).toBe('error');expect(askError).not.toHaveProperty('notAccepted');
+    }
+    expect(h.native[0].postMessage).toHaveBeenCalledTimes(failure==='post failure'?2:1);
+    expect(h.runtime.connectNative).toHaveBeenCalledOnce();
+    h.stop();
+  });
+  it.each(['connection','settings timeout'])('releases an unposted ask on native %s failure',async failure=>{
+    vi.useFakeTimers();
+    const h=broker(),port=h.open(),ask=elevated();
+    if(failure==='connection'){
+      h.runtime.connectNative.mockImplementationOnce(()=>{throw new Error('Native unavailable');});
+      port.receive(request());
+    }else{
+      let finish!:(result:unknown)=>void;
+      vi.stubGlobal('chrome',{storage:{local:{get:()=>new Promise(done=>{finish=done;})}}});
+      port.receive(ask);await vi.advanceTimersByTimeAsync(590_000);
+      finish({[settingsKey]:ask.settings});await flushBroker();
+    }
+    expect(port.postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({id:'ask-1',type:'error',notAccepted:true}));
+    expect(h.native).toHaveLength(0);
+    h.open().receive(request('next'));
+    expect(h.native[0].postMessage).toHaveBeenCalledExactlyOnceWith(request('next'));
     h.stop();
   });
   it.each(['cancel','disconnect'])('cannot dispatch a late elevated request after %s during authorization',async action=>{
@@ -232,7 +290,7 @@ describe('Codex native broker', () => {
     first.receive(request('cancel', 'cancel'));
     h.native[0].receive({ id: 'cancel', type: 'done' });
     second.receive(request('still-busy'));
-    expect(second.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'still-busy', type: 'error' }));
+    expect(second.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'still-busy', type: 'error', notAccepted: true }));
     h.native[0].receive({ id: 'first', type: 'done', text: 'Partial response' });
     second.receive(request('second'));
     expect(h.native[1].postMessage).toHaveBeenLastCalledWith(request('second'));
@@ -270,6 +328,30 @@ describe('Codex native broker', () => {
 });
 
 describe('Codex page client', () => {
+  it.each(['ask','steer'] as const)('marks %s unsent on synchronous connection failure, including an invalidated tab',async op=>{
+    const h=clientHarness(),events=vi.fn();
+    h.runtime.connect.mockImplementationOnce(()=>{throw new Error('Extension context invalidated');});
+    await expect(h.client.request(op,{question:'Check'},events)).rejects.toThrow('Refresh');
+    await expect(h.client.request(op,{question:'Check again'},events)).rejects.toThrow('Refresh');
+    expect(events).toHaveBeenCalledTimes(2);
+    for(const [event] of events.mock.calls)expect(event).toMatchObject({type:'error',notAccepted:true});
+    expect(h.runtime.connect).toHaveBeenCalledOnce();h.client.close();
+  });
+  it.each(['post failure','disconnect','timeout'])('distinguishes synchronous refusal from a lost reply on page %s',async failure=>{
+    vi.useFakeTimers();
+    const h=clientHarness(),askEvents=vi.fn(),steerEvents=vi.fn();
+    const ask=h.client.request('ask',{question:'First'},askEvents).catch(error=>error);
+    if(failure==='post failure')h.ports[0].postMessage.mockImplementationOnce(()=>{throw new Error('Disconnected port');});
+    const steer=h.client.request('steer',{question:'Second'},steerEvents).catch(error=>error);
+    if(failure==='disconnect')h.ports[0].disconnected();
+    if(failure==='timeout')await vi.advanceTimersByTimeAsync(600_000);
+    expect(await ask).toBeInstanceOf(Error);expect(await steer).toBeInstanceOf(Error);
+    expect(askEvents).not.toHaveBeenCalled();
+    if(failure==='post failure')expect(steerEvents).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({type:'error',notAccepted:true}));
+    else expect(steerEvents).not.toHaveBeenCalled();
+    expect(h.runtime.connect).toHaveBeenCalledOnce();expect(h.ports[0].postMessage).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);h.client.close();
+  });
   it('shares one port, matches replies, and delivers streamed deltas before completion', async () => {
     const h = clientHarness(), events = vi.fn();
     const answer = h.client.request('ask', { question: 'Why?' }, events);

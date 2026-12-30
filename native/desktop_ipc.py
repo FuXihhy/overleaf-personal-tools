@@ -19,7 +19,7 @@ import threading
 import uuid
 
 if os.name == 'nt':
-    from windows_desktop import NamedPipeSocket, PIPE_PATH
+    from windows_desktop import NamedPipeSocket, NamedPipeUnavailable, PIPE_PATH, writer_lock_busy
 elif os.name == 'posix':
     import fcntl
 
@@ -43,7 +43,7 @@ class DesktopIPCError(Exception):
 
 
 class DesktopUnavailable(DesktopIPCError):
-    """No Unix listener was reachable before sending any protocol data."""
+    """No socket or pipe listener existed before sending any protocol data."""
 
 
 def _uuid(value):
@@ -56,15 +56,18 @@ def writer_is_busy(conversation_id):
     The result is advisory only: False does not reserve a writer or prove that
     a future resume will succeed. Unknown layouts and unsafe paths return None.
     """
-    if (not _uuid(conversation_id) or os.name != 'posix'
-            or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
-            or os.open not in os.supports_dir_fd):
+    if not _uuid(conversation_id):
         return None
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
     if not home.is_absolute() or '..' in home.parts:
         return None
-    uid = os.getuid()
     name = conversation_id.lower() + '.lock'
+    if os.name == 'nt':
+        return writer_lock_busy(home, name)
+    if (os.name != 'posix' or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
+            or os.open not in os.supports_dir_fd):
+        return None
+    uid = os.getuid()
     try:
         with ExitStack() as handles:
             # Anchor each lookup to the descriptor just inspected. Do not
@@ -156,7 +159,10 @@ class DesktopIPC:
         self._socket = None
         try:
             if os.name == 'nt':
-                self._socket = NamedPipeSocket(self.path, timeout)
+                try:
+                    self._socket = NamedPipeSocket(self.path, timeout)
+                except NamedPipeUnavailable as error:
+                    raise DesktopUnavailable(str(error)) from error
                 self.peer_started_at = self._socket.peer['created_at']
             else:
                 _check_socket(self.path)

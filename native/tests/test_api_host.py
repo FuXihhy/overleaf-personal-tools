@@ -100,11 +100,37 @@ class APIHostTests(unittest.TestCase):
     def test_unknown_provider_fails_without_falling_back_to_codex(self):
         result = self.send(request(providerId=OTHER_PROVIDER), 'error')
         self.assertIn('no longer exists', result['message'])
+        self.assertTrue(result['notAccepted'])
         self.server_factory.assert_not_called()
         self.connection_factory.assert_not_called()
 
+    def test_api_disconnect_after_submission_does_not_roll_back_or_replay(self):
+        connection = mock.Mock()
+        connection.stream.side_effect = host.APIError('transport disconnected')
+        self.connection_factory.side_effect = None
+        self.connection_factory.return_value = connection
+        value = request(providerId=self.profile['id'])
+        result = self.send(value, 'error')
+        self.assertNotIn('notAccepted', result)
+        self.assertNotIn('conversationId', result)
+        connection.stream.assert_called_once()
+        self.assertTrue(any(event['type'] == 'started' for event in self.messages.values))
+        page = self.native.api_backend.store_for(value).page(value)
+        self.assertEqual([item['text'] for item in page['messages']], [value['question']])
+
+    def test_changed_conversation_is_rejected_before_api_submission(self):
+        first = self.send(request(providerId=self.profile['id']), 'done')
+        result = self.send(request(id='stale', providerId=self.profile['id'],
+                                   expectedConversationId=None), 'error')
+        self.assertTrue(result.get('notAccepted'))
+        self.assertIn('another window', result['message'])
+        self.assertEqual(len(self.connections), 1)
+        self.assertEqual(self.native.api_backend.store_for({'providerId': self.profile['id']}).read(request()),
+                         first['threadId'])
+
     def test_credentials_are_rejected_on_normal_question_envelope(self):
         result = self.send(request(profile={'apiKey': SECRET}, providerId=self.profile['id']), 'error')
+        self.assertTrue(result['notAccepted'])
         self.assertIn('extension connection settings', result['message'])
         self.assertNotIn(SECRET, json.dumps(result))
         self.server_factory.assert_not_called()
@@ -166,9 +192,39 @@ class APIHostTests(unittest.TestCase):
         stopped = self.messages.wait('done', 'stop')
         self.assertTrue(stopped['cancelled'])
         self.start_worker.set()
-        result = self.messages.wait('done')
+        result = self.messages.wait('error')
+        self.assertTrue(result['notAccepted'])
         self.assertTrue(result['cancelled'])
         self.server_factory.assert_not_called()
+        self.connection_factory.assert_not_called()
+
+    def test_cancel_during_api_context_preparation_keeps_question_unsent(self):
+        value = request(providerId=self.profile['id'])
+        def cancel(*args):
+            self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel',
+                                'projectId': PROJECT, 'providerId': self.profile['id']})
+            return []
+        with mock.patch.object(self.native.api_backend, '_messages', side_effect=cancel):
+            result = self.send(value, 'error')
+        self.assertTrue(self.messages.wait('done', 'stop')['cancelled'])
+        self.assertTrue(result['notAccepted'])
+        self.assertTrue(result['cancelled'])
+        self.assertIsNone(self.native.api_backend.store_for(value).read(value))
+        self.connection_factory.assert_not_called()
+
+    def test_cancel_during_new_local_conversation_returns_empty_binding(self):
+        value = request(providerId=self.profile['id'])
+        store = self.native.api_backend.store_for(value)
+        original = store.write
+        def cancel(*args):
+            original(*args)
+            self.native.api_backend.cancel()
+        with mock.patch.object(store, 'write', side_effect=cancel):
+            result = self.send(value, 'error')
+        self.assertTrue(result['notAccepted'])
+        self.assertTrue(result['cancelled'])
+        self.assertEqual(result['conversationId'], store.read(value))
+        self.assertEqual(store.page(value)['messages'], [])
         self.connection_factory.assert_not_called()
 
     def test_wrong_provider_cannot_cancel_a_queued_question(self):

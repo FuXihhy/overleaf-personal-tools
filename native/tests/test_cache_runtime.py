@@ -298,12 +298,33 @@ class NativeCacheAdmissionTests(unittest.TestCase):
         self.assertEqual(done['text'], 'First answer.')
         self.assertEqual(self.cache.info(self.scope)['pinCount'], 0)
 
+    def test_cancel_immediately_before_start_releases_pin_and_skips_rpc(self):
+        server = FakeServer(Path(self.tmp.name).resolve())
+        self.wire_server(server)
+        original = self.cache.uncertain_turn
+        def cancel_during_pin(*args):
+            original(*args)
+            self.host.handle({'version': 1, 'id': 'stop', 'op': 'cancel'})
+        events = Messages()
+        with mock.patch.object(host, 'write_message', events.add), mock.patch.object(
+                self.cache, 'uncertain_turn', side_effect=cancel_during_pin):
+            self.host.handle(self.request(snapshotId=self.snapshot))
+            self.assertTrue(events.wait('done', 'stop')['cancelled'])
+            error = events.wait('error', 'request')
+        self.assertTrue(error['cancelled'])
+        self.assertTrue(error['notAccepted'])
+        self.assertEqual(error['conversationId'], self.host.store.read(self.request()))
+        self.assertEqual(self.cache.info(self.scope)['pinCount'], 0)
+        self.assertNotIn('turn/start', [method for method, _ in server.calls])
+
     def test_real_worker_lost_rpc_ack_retains_unknown_pin(self):
         self.wire_server(FakeServer(Path(self.tmp.name).resolve()), failure=host.HostError('transport disconnected'))
         events = Messages()
         with mock.patch.object(host, 'write_message', events.add):
             self.host.handle(self.request(snapshotId=self.snapshot))
-            events.wait('error', 'request', timeout=5)
+            error = events.wait('error', 'request', timeout=5)
+        self.assertNotIn('notAccepted', error)
+        self.assertNotIn('conversationId', error)
         pins = list(self.cache.pins(self.scope).values())
         self.assertEqual(len(pins), 1)
         self.assertEqual((pins[0]['state'], pins[0]['thread']), ('uncertain', None))
@@ -314,7 +335,10 @@ class NativeCacheAdmissionTests(unittest.TestCase):
         events = Messages()
         with mock.patch.object(host, 'write_message', events.add):
             self.host.handle(self.request(snapshotId=self.snapshot))
-            events.wait('error', 'request', timeout=5)
+            error = events.wait('error', 'request', timeout=5)
+        self.assertTrue(error['notAccepted'])
+        self.assertEqual(error['conversationId'], self.host.store.read(self.request()))
+        self.assertEqual(self.host.store.page(self.request())['messages'], [])
         self.assertEqual(self.cache.info(self.scope)['pinCount'], 0)
         self.assertNotIn('turn/start', [method for method, _params in server.calls])
 
@@ -358,7 +382,7 @@ class NativeCacheAdmissionTests(unittest.TestCase):
         self.assertEqual(self.cache.info(self.scope)['pinCount'], 0)
         connection.close.assert_called()
 
-    def test_desktop_owner_route_pins_admission_and_releases_confirmed_turn(self):
+    def desktop_owner(self):
         from test_desktop_handoff import FakeIPC
         from test_codex_sync import World
         from test_codex_host import THREAD
@@ -367,6 +391,24 @@ class NativeCacheAdmissionTests(unittest.TestCase):
         self.host.server_factory = world.server
         self.host.desktop_factory = lambda: ipc
         self.host.store.write(self.request(), THREAD)
+        return ipc
+
+    def test_desktop_start_releases_pin_only_for_confirmed_rejection(self):
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                ipc = self.desktop_owner()
+                ipc.fail_start = host.DesktopIPCError('timeout' if unknown else 'no-client-found', outcome_unknown=unknown)
+                events = Messages()
+                with mock.patch.object(host, 'write_message', events.add), mock.patch.object(self.host, 'verify_desktop_reader_startup'):
+                    self.host.handle(self.request(snapshotId=self.snapshot))
+                    error = events.wait('error', 'request', timeout=5)
+                self.assertEqual(sum(name == 'start' for name, _args in ipc.calls), 1)
+                self.assertEqual(error.get('notAccepted', False), not unknown)
+                pins = list(self.cache.pins(self.scope).values())
+                self.assertEqual([pin['state'] for pin in pins], ['uncertain'] if unknown else [])
+
+    def test_desktop_owner_route_pins_admission_and_releases_confirmed_turn(self):
+        ipc = self.desktop_owner()
         original = ipc.start_turn
         def start(*args, **kwargs):
             self.assertEqual(next(iter(self.cache.pins(self.scope).values()))['state'], 'uncertain')

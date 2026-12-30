@@ -19,6 +19,8 @@ class SteerServer(FakeServer):
             assert_additional_context_contract(params)
             self.calls.append((method, params))
             if self.steer_error:
+                if isinstance(self.steer_error, Exception):
+                    raise self.steer_error
                 raise host.HostError(self.steer_error)
             return {'turnId': self.steer_turn or self.current_turn}
         return super().request(method, params, timeout)
@@ -73,15 +75,41 @@ class SteeringTests(unittest.TestCase):
                                    {'projectId':'fedcba987654321001234567'}, {'providerId':THREAD}]):
             values = dict(id='bad-'+str(i), op='steer', expectedConversationId=THREAD, expectedTurnId=started['turnId'])
             values.update(fields); self.native.handle(request(**values))
-            self.messages.wait('error', values['id'])
+            self.assertTrue(self.messages.wait('error', values['id'])['notAccepted'])
         self.assertFalse(any(method == 'turn/steer' for method, _ in server.calls))
+    def test_missing_steer_snapshot_rejects_without_affecting_current_reply(self):
+        started = self.start()
+        self.steer(started, snapshotId='a' * 64)
+        result = self.messages.wait('error', 'steer-1')
+        self.assertTrue(result['notAccepted'])
+        self.assertEqual(result['errorCode'], 'source_unavailable')
+        self.assertFalse(any(method in ('turn/steer', 'turn/interrupt') for method, _ in self.servers[-1].calls))
+        self.servers[-1].complete(); self.messages.wait('done')
+    def test_only_explicit_steer_rpc_refusal_allows_rollback(self):
+        started = self.start(); server = self.servers[-1]
+        for i, (method, code, rejected) in enumerate([
+            ('turn/steer', -32602, True), ('turn/steer', -32603, False), ('turn/start', -32602, False),
+        ]):
+            server.steer_error = host.AppServerRPCError(method, {'code': code, 'message': 'no active turn'})
+            identifier = 'rpc-' + str(i)
+            self.native.handle(request(id=identifier, op='steer', expectedConversationId=THREAD, expectedTurnId=started['turnId']))
+            event = self.messages.wait('error', identifier)
+            self.assertEqual(event.get('notAccepted', False), rejected)
+        self.assertEqual(sum(method == 'turn/steer' for method, _ in server.calls), 3)
+        self.assertEqual(len(self.store.page(request())['messages']), 1)
+        server.complete(); self.messages.wait('done')
     def test_finished_or_uncertain_steer_never_restarts_replays_or_replaces_answer(self):
         started = self.start(); server = self.servers[-1]
         server.steer_error = 'no active turn to steer'
-        self.steer(started); self.assertIn('not automatically queued',self.messages.wait('error','steer-1')['message'])
+        self.steer(started)
+        error = self.messages.wait('error','steer-1')
+        self.assertNotIn('notAccepted', error)
+        self.assertIn('may already have been received', error['message'])
         server.steer_error = 'Codex did not respond to turn/steer in time.'
         self.native.handle(request(id='uncertain', op='steer', expectedConversationId=THREAD, expectedTurnId=started['turnId']))
-        self.assertIn('may already have been received',self.messages.wait('error','uncertain')['message'])
+        error = self.messages.wait('error','uncertain')
+        self.assertNotIn('notAccepted', error)
+        self.assertIn('may already have been received', error['message'])
         self.assertEqual(sum(method == 'turn/steer' for method,_ in server.calls),2)
         self.assertEqual(sum(method == 'turn/start' for method,_ in server.calls),1)
         self.assertFalse(any(method == 'turn/interrupt' for method,_ in server.calls))
@@ -89,7 +117,9 @@ class SteeringTests(unittest.TestCase):
     def test_closed_desktop_route_does_not_accidentally_steer_independent_reader(self):
         started = self.start();self.native.desktop_routed = True
         self.steer(started)
-        self.assertIn('reply connection has ended',self.messages.wait('error','steer-1')['message'])
+        error = self.messages.wait('error','steer-1')
+        self.assertTrue(error['notAccepted'])
+        self.assertIn('reply connection has ended',error['message'])
         self.assertFalse(any(method=='turn/steer' for method,_ in self.servers[-1].calls))
         self.native.desktop_routed = False
     def test_pending_steer_does_not_block_cancel_acknowledgement(self):
@@ -104,6 +134,9 @@ class SteeringTests(unittest.TestCase):
         server.request = delayed
         self.steer(started)
         self.assertTrue(entered.wait(1))
+        self.native.handle(request(id='pending', op='steer', expectedConversationId=THREAD,
+                                   expectedTurnId=started['turnId']))
+        self.assertTrue(self.messages.wait('error','pending')['notAccepted'])
         self.native.handle({'version':1,'id':'cancel','op':'cancel'})
         self.assertTrue(self.messages.wait('done','cancel')['cancelled'])
         release.set();self.messages.wait('steered','steer-1');self.messages.wait('done')

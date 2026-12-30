@@ -26,7 +26,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = 'gpt-6-luna'
 EFFORT = 'low'
-OUTPUT = ROOT / 'artifacts' / 'windows-live-acceptance.json'
+VERSION = json.loads((ROOT / 'package.json').read_bytes())['version']
+OUTPUT = ROOT / 'artifacts' / f'windows-live-acceptance-{VERSION}.json'
 TERMINAL = {'source', 'status', 'history', 'done', 'error'}
 
 
@@ -128,10 +129,15 @@ def turn_summary(event, records, sentinels):
         'cancelled': event.get('cancelled', False),
         'answer_sha256': digest(answer),
         'answer_characters': len(answer),
+        # Codex now sends replacement snapshots. A final snapshot alone does
+        # not prove streaming. Retain counts only, never the answer or activity.
+        'streamed': any((value.get('type') == 'delta' and bool(value.get('text'))) or
+                        (value.get('type') == 'response' and 0 < len(value.get('text', '')) < len(answer))
+                        for _, value in records),
         'observed_sentinels': [value for value in sentinels if value in answer],
         'event_counts': dict(Counter(value.get('type') for _, value in records)),
         'timeline': [{'seconds': seconds, 'type': value.get('type'),
-                      **({'characters': len(value.get('text', ''))} if value.get('type') == 'delta' else {})}
+                      **({'characters': len(value.get('text', ''))} if value.get('type') in ('delta', 'response') else {})}
                      for seconds, value in records],
     }
 
@@ -189,7 +195,7 @@ def continue_confirmed_failure(manifest, report):
     report['first_turn_canonical_audit'] = audit
     report['first_turn_failure_kind'] = 'completed_model_turn_omitted_last_snapshot_id_character'
     report['created_thread_id'] = thread
-    report['checks']['native_streaming'] = first['event_counts'].get('delta', 0) > 0
+    report['checks']['native_streaming'] = first['streamed']
     report['outcome'] = 'running_explicit_correction'
     report['correction_started_at_utc'] = timestamp()
     save(report)
@@ -351,8 +357,8 @@ def main():
         require_success(first, 'done')
         if first.get('cancelled') or not all(s in first.get('text', '') for s in sentinels):
             raise RuntimeError('The first turn did not return both exact cross-file sentinels.')
-        if report['first_turn']['event_counts'].get('delta', 0) < 1:
-            raise RuntimeError('No native streaming delta was observed.')
+        if not report['first_turn']['streamed']:
+            raise RuntimeError('No intermediate answer text was observed before completion.')
         thread = first['threadId']
         report['created_thread_id'] = thread
         report['checks'].update(cross_file_answer=True, native_streaming=True)

@@ -12,7 +12,6 @@ export class CodexClient {
   constructor(private readonly projectId: string, private readonly accountId?: string, private readonly onContextInvalidated?: () => void) {}
 
   request(op: CodexRequest['op'], data: RequestData = {}, onEvent?: (event: CodexEvent) => void): Promise<CodexEvent> {
-    if (this.contextInvalidated) return Promise.reject(runtimeConnectionError('Extension context invalidated.'));
     const send = () => this.sendOnce(op, data, onEvent);
     // A port may disappear after the native process accepted a turn. Never
     // replay ask/new-chat/history-select (or cancel) after an uncertain result.
@@ -59,6 +58,7 @@ export class CodexClient {
     return new Promise((resolve, reject) => {
       let port: chrome.runtime.Port | undefined;
       try {
+        if (this.contextInvalidated) throw runtimeConnectionError('Extension context invalidated.');
         port = this.connect();
         const timer = setTimeout(() => {
           const error = new RuntimeConnectionError('timeout', 'Codex request timed out. Try again.');
@@ -73,6 +73,12 @@ export class CodexClient {
         port.postMessage({ ...data, version: 1, id, op, projectId: this.projectId, ...(this.accountId ? { accountId: this.accountId } : {}) } satisfies CodexRequest);
       } catch (raw) {
         const error = runtimeConnectionError(raw);
+        // Only setup and synchronous postMessage failures reach this catch.
+        // Never infer non-admission from a later timeout or port disconnect.
+        if (op === 'ask' || op === 'steer') {
+          try { onEvent?.({id,type:'error',notAccepted:true,message:error.message}); }
+          catch { /* Preserve the original transport error. */ }
+        }
         if (port) this.dropConnection(port, error);
         else if (this.port) this.dropConnection(this.port, error);
         reject(error);

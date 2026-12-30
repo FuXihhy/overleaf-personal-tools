@@ -48,6 +48,11 @@ class TurnInstructionsTests(unittest.TestCase):
     def assert_not_submitted(self):
         self.assertNotIn('turn/start', [method for method, _ in self.server.calls])
         self.assertFalse(any(item['type'] in ('started', 'delta', 'done') for item in self.messages.values))
+        error = next(item for item in self.messages.values if item['type'] == 'error')
+        self.assertTrue(error['notAccepted'])
+        self.assertEqual(error['conversationId'], THREAD)
+        self.assertEqual(self.native.store.read(request()), THREAD)
+        self.assertEqual(self.native.store.page(request())['messages'], [])
 
     def test_resumed_legacy_chat_gets_current_reader_instructions_at_turn_boundary(self):
         self.native.store.write(request(), THREAD)
@@ -117,6 +122,13 @@ class TurnInstructionsTests(unittest.TestCase):
         self.assertIn('No question was sent', result['message'])
         self.assert_not_submitted()
         self.assertNotIn('model/list', [method for method, _ in self.server.calls])
+        self.server.resume_settings['model'] = 'fixed-model'
+        self.native.handle(request(id='retry', expectedConversationId=result['conversationId']))
+        self.messages.wait('done', 'retry')
+        methods = [method for method, _ in self.server.calls]
+        self.assertEqual(methods.count('thread/start'), 1)
+        self.assertEqual(methods.count('thread/resume'), 1)
+        self.assertEqual(methods.count('turn/start'), 1)
 
     def test_invalid_model_rejects_before_start(self):
         self.server.resume_settings['model'] = 'not a model identifier'
@@ -130,6 +142,41 @@ class TurnInstructionsTests(unittest.TestCase):
         result = self.messages.wait('error')
         self.assertIn('unsupported reasoning', result['message'])
         self.assert_not_submitted()
+
+    def test_malformed_input_effort_rejects_without_making_a_thread(self):
+        self.native.handle(request(settings={'effort': {'unexpected': 'object'}}))
+        result = self.messages.wait('error')
+        self.assertTrue(result['notAccepted'])
+        self.assertNotIn('conversationId', result)
+        self.assertEqual(self.server.calls, [])
+
+    def cancel_during(self, rpc):
+        original = self.server.request
+        def call(method, params, timeout=None):
+            result = original(method, params, timeout)
+            if method == rpc:
+                self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel'})
+            return result
+        self.server.request = call
+        self.native.handle(request())
+        self.assertTrue(self.messages.wait('done', 'stop')['cancelled'])
+        error = self.messages.wait('error')
+        self.assertTrue(error['notAccepted'])
+        self.assertTrue(error['cancelled'])
+        self.assertFalse(any(method in ('turn/start', 'turn/interrupt') for method, _ in self.server.calls))
+        self.assertFalse(any(e['type'] == 'started' for e in self.messages.values))
+        return error
+
+    def test_cancel_during_account_check_never_opens_thread(self):
+        error = self.cancel_during('account/read')
+        self.assertNotIn('conversationId', error)
+        self.assertIsNone(self.native.store.read(request()))
+
+    def test_cancel_during_thread_creation_returns_empty_thread_without_starting(self):
+        error = self.cancel_during('thread/start')
+        self.assertEqual(error['conversationId'], THREAD)
+        self.assertEqual(self.native.store.read(request()), THREAD)
+        self.assertEqual(self.native.store.page(request())['messages'], [])
 
     def test_snapshot_reader_must_be_available_before_resumed_question(self):
         value = request()

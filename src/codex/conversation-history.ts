@@ -321,7 +321,7 @@ export function createConversationHistory(options: ConversationHistoryOptions) {
   }
   search.oninput = event => { if (!(event as InputEvent).isComposing) searchHistory(false); };
   search.onkeydown = event => {
-    if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); searchHistory(true); }
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); searchHistory(true); }
   };
   retry.onclick = () => { if (!busy && !switching && !loading) void retryAction?.(); };
   more.onclick = () => { if (nextCursor) void load(nextCursor); };

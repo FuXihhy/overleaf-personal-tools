@@ -22,6 +22,22 @@ SPEC.loader.exec_module(runner)
 SMOKE_SPEC = importlib.util.spec_from_file_location('native_smoke', SCRIPT.with_name('windows-native-smoke.py'))
 smoke = importlib.util.module_from_spec(SMOKE_SPEC)
 SMOKE_SPEC.loader.exec_module(smoke)
+LIVE_SPEC = importlib.util.spec_from_file_location('live_acceptance', SCRIPT.with_name('windows-live-acceptance.py'))
+live = importlib.util.module_from_spec(LIVE_SPEC)
+LIVE_SPEC.loader.exec_module(live)
+
+
+class LiveEvidenceTests(unittest.TestCase):
+    def test_streaming_requires_intermediate_text_not_activity_or_final_snapshot(self):
+        final = {'type': 'done', 'text': 'synthetic answer'}
+        records = [(1, {'type': 'response', 'activity': 'private activity'}),
+                   (2, dict(final, type='response')), (3, final)]
+        self.assertFalse(live.turn_summary(final, records, [])['streamed'])
+        for event in ('response', 'delta'):
+            summary = live.turn_summary(final, [(0, {'type': event, 'text': 'synthetic'})] + records, [])
+            self.assertTrue(summary['streamed'])
+            self.assertNotIn('synthetic', json.dumps(summary))
+            self.assertNotIn('private activity', json.dumps(summary))
 
 
 def completed(output='', code=0, timed_out=False):

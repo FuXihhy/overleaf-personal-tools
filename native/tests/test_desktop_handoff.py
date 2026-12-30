@@ -223,6 +223,44 @@ class DesktopHandoffTests(unittest.TestCase):
         self.assertFalse(context['inheritThreadSettings'])
         self.assert_owner_retained()
 
+    def test_cancel_during_owner_model_lookup_never_starts_or_interrupts(self):
+        self.ipc.on_settings = lambda: self.native.handle({'version': 1, 'id': 'stop', 'op': 'cancel'})
+        self.ask()
+        self.assertTrue(self.messages.wait('done', 'stop')['cancelled'])
+        error = self.messages.wait('error')
+        self.assertTrue(error['cancelled'])
+        self.assertTrue(error['notAccepted'])
+        self.assertFalse(any(method in ('start', 'interrupt') for method, _ in self.ipc.calls))
+        self.assert_owner_retained()
+
+    def test_missing_owner_model_rejects_before_start(self):
+        self.ipc.settings = {}
+        self.ask()
+        error = self.messages.wait('error')
+        self.assertIn('current model', error['message'])
+        self.assertTrue(error['notAccepted'])
+        self.assertFalse(any(method == 'start' for method, _ in self.ipc.calls))
+        self.assert_owner_retained()
+
+    def test_invalid_owner_effort_rejects_before_start(self):
+        self.ipc.settings['reasoningEffort'] = {'unexpected': 'object'}
+        self.ask()
+        error = self.messages.wait('error')
+        self.assertIn('unsupported reasoning', error['message'])
+        self.assertTrue(error['notAccepted'])
+        self.assertFalse(any(method == 'start' for method, _ in self.ipc.calls))
+        self.assert_owner_retained()
+
+    def test_router_refusal_is_unsent_and_never_replayed(self):
+        self.ipc.fail_start = host.DesktopIPCError('no-client-found', outcome_unknown=False)
+        self.ask()
+        error = self.messages.wait('error')
+        self.assertTrue(error['notAccepted'])
+        self.assertEqual(sum(method == 'start' for method, _ in self.ipc.calls), 1)
+        self.assertFalse(any(method == 'interrupt' for method, _ in self.ipc.calls))
+        self.assertEqual(len(self.store.page(request())['messages']), 2)
+        self.assert_owner_retained()
+
     def test_unknown_delivery_is_never_replayed_or_interrupted(self):
         self.ipc.fail_start = host.DesktopIPCError('timeout after dispatch', outcome_unknown=True)
         self.ask()
@@ -238,7 +276,9 @@ class DesktopHandoffTests(unittest.TestCase):
     def test_missing_turn_confirmation_fails_closed_without_recording_an_answer(self):
         self.ipc.bad_result = True
         self.ask()
-        self.assertIn('not sent again', self.messages.wait('error')['message'])
+        error = self.messages.wait('error')
+        self.assertIn('not sent again', error['message'])
+        self.assertNotIn('notAccepted', error)
         self.assertEqual(len(self.store.page(request())['messages']), 2)
         self.assertFalse(any(method == 'interrupt' for method, _ in self.ipc.calls))
         self.assert_owner_retained()
@@ -246,7 +286,9 @@ class DesktopHandoffTests(unittest.TestCase):
     def test_revision_is_checked_again_after_owner_discovery(self):
         self.ipc.on_settings = lambda: self.world.turns.append(turn('raced', 'Another desktop question', 'Answer', timestamp=20))
         self.ask()
-        self.assertIn('New messages arrived', self.messages.wait('error')['message'])
+        error = self.messages.wait('error')
+        self.assertIn('New messages arrived', error['message'])
+        self.assertTrue(error['notAccepted'])
         self.assertFalse(any(method == 'start' for method, _ in self.ipc.calls))
         self.assert_owner_retained()
 
@@ -324,6 +366,24 @@ class DesktopHandoffTests(unittest.TestCase):
         self.assertEqual(sum(method=='start' for method,_ in self.ipc.calls),1)
         self.assertEqual(sum(method=='steer' for method,_ in self.ipc.calls),2)
         self.assertFalse(any(method=='interrupt' for method,_ in self.ipc.calls))
+
+    def test_desktop_steer_refusal_and_unknown_delivery_do_not_restart_original(self):
+        self.ipc.finished = False
+        self.ask()
+        self.messages.wait('started')
+        self.ipc.steer_turn = mock.Mock(side_effect=[
+            host.DesktopIPCError('no-client-found', outcome_unknown=False),
+            host.DesktopIPCError('no active turn', outcome_unknown=True),
+        ])
+        for identifier, rejected in [('refused', True), ('uncertain', False)]:
+            self.native.handle(request(id=identifier, op='steer', expectedConversationId=THREAD,
+                                       expectedTurnId=TURN, question='Guide this reply'))
+            self.assertEqual(self.messages.wait('error', identifier).get('notAccepted', False), rejected)
+        self.assertEqual(self.ipc.steer_turn.call_count, 2)
+        self.assertEqual(sum(method == 'start' for method, _ in self.ipc.calls), 1)
+        self.assertFalse(any(method == 'interrupt' for method, _ in self.ipc.calls))
+        self.complete_durable_turn('Original answer')
+        self.messages.wait('done')
 
     def test_desktop_steer_acknowledges_newer_active_turn_in_same_chat(self):
         self.ipc.finished = False; self.ask(); self.messages.wait('started')

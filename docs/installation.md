@@ -139,7 +139,9 @@ Windows 使用 AppContainer + Job Object 隔离编译，安装位置和详细机
 
 ## 5. 更新
 
-从 0.12.33 至 0.12.35 更新到 0.12.36 只需重新加载扩展并刷新项目页面，已有本机助手继续使用。更新前请保存未发出的草稿。
+**macOS 0.12.38** 请下载[同一发行版](https://github.com/FuXihhy/overleaf-personal-tools/releases/tag/v0.12.38)的扩展和源码。使用问答功能时，在新源码根目录按第 2 节更新 Codex/API 助手。已配置 Codex 的用户运行 `/usr/bin/python3 native/install_codex.py --install` 即可保留工作区。仅用 API 或 Antigravity 的用户沿用 `--api-only`。如已启用本机 TeX，运行 `/usr/bin/python3 native/install.py --install` 更新预览助手至 0.2.3。原有项目读取器未变，从 0.12.36 更新无需重启 Codex。保存未发送的草稿，将扩展包解压到原扩展目录，在 Chrome 重新加载扩展并刷新项目页。
+
+更新至 [Windows 0.12.37](windows.md) 时请用对应源码执行第 3 节的安装命令，更新 Codex/API 助手和预览助手，再重新加载 Chrome 扩展并刷新项目页面。只用浏览器功能时可仅替换解压的扩展。原有工作区和浏览器设置可保留。首次启用本机偏好见[四项设置示例](windows.md#本机预览偏好)。
 
 从早于 0.12.33 的版本升级时请同时更新扩展和 Codex/API 本机助手，以使用历史正文搜索和生成期间的只读预览。无需重新配置已有的 API 密钥。
 

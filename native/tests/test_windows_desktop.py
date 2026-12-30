@@ -18,10 +18,66 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import windows_desktop as desktop
+import desktop_ipc
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows kernel integration')
 class WindowsDesktopTests(unittest.TestCase):
+    def test_missing_pipe_is_unavailable_but_rejected_peer_is_not_retried(self):
+        path = r'\\.\pipe\overleaf-missing-' + str(uuid.uuid4())
+        with mock.patch.object(desktop, 'PIPE_PATH', path):
+            with self.assertRaises(desktop_ipc.DesktopUnavailable) as absent:
+                desktop_ipc.DesktopIPC(path)
+            self.assertFalse(absent.exception.outcome_unknown)
+        with self.assertRaises(desktop_ipc.DesktopIPCError) as rejected:
+            desktop_ipc.DesktopIPC(path)
+        self.assertNotIsInstance(rejected.exception, desktop_ipc.DesktopUnavailable)
+
+    def test_observes_only_exclusive_writer_without_creating_or_mutating_lock(self):
+        import msvcrt
+        thread = str(uuid.uuid4())
+        k, _ = desktop._win()
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {'CODEX_HOME': temp}):
+            locks = Path(temp) / 'thread-writer-locks'
+            path = locks / (thread + '.lock')
+            self.assertIsNone(desktop_ipc.writer_is_busy(thread))
+            self.assertFalse(locks.exists())
+            locks.mkdir()
+            self.assertIs(desktop_ipc.writer_is_busy(thread), False)
+            self.assertFalse(path.exists())
+            path.write_bytes(b'unchanged')
+            with path.open('rb') as owner:
+                handle = msvcrt.get_osfhandle(owner.fileno())
+                for flags, expected in ((1, False), (3, True)):
+                    ov = desktop._Overlapped()
+                    self.assertTrue(k.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(ov)))
+                    try:
+                        self.assertIs(desktop_ipc.writer_is_busy(thread.upper()), expected)
+                        self.assertIs(desktop_ipc.writer_is_busy(str(uuid.uuid4())), False)
+                    finally:
+                        self.assertTrue(k.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov)))
+                    self.assertIs(desktop_ipc.writer_is_busy(thread), False)
+            self.assertEqual(path.read_bytes(), b'unchanged')
+
+    def test_unknown_or_unsafe_lock_layout_is_inconclusive(self):
+        thread = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {'CODEX_HOME': temp}):
+            locks = Path(temp) / 'thread-writer-locks'
+            locks.mkdir()
+            path = locks / (thread + '.lock')
+            path.mkdir()
+            self.assertIsNone(desktop_ipc.writer_is_busy(thread))
+            path.rmdir()
+            path.touch()
+            with mock.patch('platform_utils.owned_by_user', return_value=False):
+                self.assertIsNone(desktop_ipc.writer_is_busy(thread))
+            os.link(path, locks / 'other')
+            self.assertIsNone(desktop_ipc.writer_is_busy(thread))
+            for invalid in ('', '../' + thread, None):
+                self.assertIsNone(desktop_ipc.writer_is_busy(invalid))
+            with mock.patch.dict(os.environ, {'CODEX_HOME': r'\\remote\share\.codex'}):
+                self.assertIsNone(desktop_ipc.writer_is_busy(thread))
+
     def pipe_server(self, callback):
         k, _ = desktop._win()
         k.CreateNamedPipeW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.LPVOID]

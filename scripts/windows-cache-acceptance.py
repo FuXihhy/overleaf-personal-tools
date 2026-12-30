@@ -106,7 +106,7 @@ def main():
         raise
     finally:
         report['launcher_exit'] = client.close()
-        output = ROOT / 'artifacts' / 'windows-cache-acceptance.json'
+        output = ROOT / 'artifacts' / f'windows-cache-acceptance-{protocol.VERSION}.json'
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(report, ensure_ascii=False))

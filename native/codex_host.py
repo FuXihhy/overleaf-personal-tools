@@ -29,13 +29,13 @@ from platform_utils import fcntl, support_directory, private_directory, private_
 from desktop_ipc import DesktopIPC, DesktopIPCError, DesktopUnavailable, writer_is_busy
 from desktop_state import DesktopThreadState, DesktopAnswerTooLarge, AssistantResponse
 from api_provider import (ProfileStore, APIBackend, APIError, API_BUDGET_LIMITS, api_reading_budget,
-                          ANTIGRAVITY_PROVIDER_ID, AntigravityPreflightError, APIPreflightError, api_effort)
+                          ANTIGRAVITY_PROVIDER_ID, AntigravityPreflightError, api_effort)
 from prompt_display import parse_generated_question
 from project_context import ProjectContextError, ProjectContextStore
 from cache_lifecycle import CacheLifecycle, CACHE_OPERATIONS, CACHE_FIELDS, validate_cache_request
 from context_transport import MAX_VALUE_BYTES, build_additional_context
 
-VERSION = "0.12.33"
+VERSION = "0.12.38"
 HOST_NAME = "com.overleaf.personal_tools.codex"
 # A 2,000-entry Unicode path manifest can exceed 2 MiB even with no content.
 # Individual operations retain their tighter validated limits.
@@ -188,6 +188,10 @@ class AccessModeUnavailable(HostError):
     """The chosen runtime could not be established before submitting input."""
 
 
+class ConversationChanged(HostError):
+    """A binding or sync check rejected a question before submission."""
+
+
 class ProjectBusyError(HostError):
     """Another host holds the scoped project lock; not a failed connection."""
     pass
@@ -199,6 +203,11 @@ class AppServerRPCError(HostError):
         super().__init__("Codex %s failed: %s" % (method, safe_error(error)))
         self.method = method
         self.code = error.get('code') if isinstance(error, dict) else None
+
+
+def rpc_rejected(error, method):
+    """Only an invalid-request or invalid-params reply proves refusal."""
+    return isinstance(error, AppServerRPCError) and error.method == method and error.code in (-32600, -32602)
 
 
 class DesktopOwnerUnavailable(HostError):
@@ -495,7 +504,7 @@ def validate_request(value):
     settings["model"] = text(settings.get("model", ""), 120, "model")
     if settings["model"] and not re.fullmatch(r"[A-Za-z0-9._:/-]+", settings["model"]):
         raise HostError("Invalid model identifier.")
-    if settings.get("effort", "") not in EFFORTS:
+    if not isinstance(settings.get("effort", ""), str) or settings.get("effort", "") not in EFFORTS:
         raise HostError("Invalid reasoning effort.")
     settings["effort"] = settings.get("effort", "")
     settings["instructions"] = text(settings.get("instructions", ""), 8000, "project instructions")
@@ -1068,7 +1077,9 @@ class SessionStore:
                                   (scope, identifier, len(prefix), prefix)).fetchall()
             valid = {message_id + ':' + str(index) for index in range(len(parts))}
             for row in existing:
-                if row['id'] not in valid:
+                # A steering message (turn:user:1:0) shares the initial
+                # question's prefix but is not a fragment of turn:user.
+                if row['id'].rsplit(':', 1)[0] == message_id and row['id'] not in valid:
                     db.execute("DELETE FROM messages WHERE scope=? AND conversation=? AND id=?", (scope, identifier, row['id']))
             db.execute("UPDATE conversations SET updated=MAX(updated,?), title=CASE WHEN title='Overleaf conversation' AND ?='user' THEN ? ELSE title END WHERE scope=? AND id=?",
                        (created, role, conversation_title(content), scope, identifier))
@@ -1448,6 +1459,17 @@ class NativeHost:
             self.cache.uncertain_turn(self.store.key(request), request['_source_pin'])
             request['_source_dispatched'] = True
 
+    def _check_before_submission(self):
+        if self.cancelled.is_set() or self.closed.is_set():
+            raise HostError('Stopped before sending. No message was sent.')
+
+    def _begin_submission(self, request):
+        # Pinning can wait for another process. Check again after the wait,
+        # before changing the classification to possibly submitted.
+        self._source_dispatched(request)
+        self._check_before_submission()
+        request['_may_have_submitted'] = True
+
     def _source_accepted(self, request, thread, turn):
         if request.get('_source_pin'):
             self.cache.accept_turn(self.store.key(request), request['_source_pin'], thread, turn)
@@ -1558,7 +1580,9 @@ class NativeHost:
             request = validate_request(raw)
         except HostError as error:
             identifier = raw.get("id", "invalid") if isinstance(raw, dict) else "invalid"
-            self.emit(identifier if isinstance(identifier, str) and ID_RE.fullmatch(identifier) else "invalid", "error", message=safe_error(error))
+            self.emit(identifier if isinstance(identifier, str) and ID_RE.fullmatch(identifier) else "invalid", "error",
+                      message=safe_error(error),
+                      **({'notAccepted': True} if isinstance(raw, dict) and raw.get('op') in ('ask', 'steer') else {}))
             return
         if request['op'].startswith('source-'):
             try:
@@ -1594,7 +1618,8 @@ class NativeHost:
         if request['op'] == 'steer':
             with self.state_lock:
                 if self.steer_pending:
-                    self.emit(request['id'], 'error', message='Wait for the current steering message to be acknowledged.')
+                    self.emit(request['id'], 'error', notAccepted=True,
+                              message='Wait for the current steering message to be acknowledged.')
                     return
                 self.steer_pending = True
             self.steer_worker = threading.Thread(target=self._handle_steer, args=(request,), daemon=True)
@@ -1610,7 +1635,8 @@ class NativeHost:
             return
         with self.state_lock:
             if self.busy:
-                self.emit(request["id"], "error", message="Codex is already answering. Stop the current answer first.")
+                self.emit(request["id"], "error", message="Codex is already answering. Stop the current answer first.",
+                          **({'notAccepted': True} if request['op'] == 'ask' else {}))
                 return
             self.busy = True
             self.cancelled.clear()
@@ -1628,8 +1654,12 @@ class NativeHost:
             kind = 'steered'
         except Exception as error:
             kind, fields = 'error', {'message': safe_error(error)}
+            if not request.get('_may_have_submitted'):
+                fields['notAccepted'] = True
+                if isinstance(error, ProjectContextError):
+                    fields['errorCode'] = 'source_unavailable'
         finally:
-            self._source_rejected(request)
+            self._source_rejected(request, confirmed=not request.get('_may_have_submitted'))
             self.source_requests.pop(request['id'], None)
         with self.state_lock:
             self.steer_pending = False
@@ -1725,24 +1755,27 @@ class NativeHost:
                       'clientUserMessageId': client_id,
                       'input': [{'type': 'text', 'text': request['question']}],
                       'additionalContext': additional_context(request)}
+            if desktop:
+                restore = {'id': client_id, 'text': request['question'], 'createdAt': int(time.time() * 1000),
+                           'cwd': str(self.workspace), 'context': {
+                               'prompt': request['question'], 'addedFiles': [], 'fileAttachments': [],
+                               'ideContext': None, 'imageAttachments': [], 'workspaceRoots': [str(self.workspace)]}}
+                params = {'threadId': thread_id, 'clientUserMessageId': client_id,
+                          'input': [{'type': 'text', 'text': request['question'], 'text_elements': []}],
+                          'additionalContext': params['additionalContext']}
+            self._begin_submission(request)
             try:
-                self._source_dispatched(request)
                 if desktop:
-                    prompt = params['input'][0]['text']
-                    restore = {'id': client_id, 'text': request['question'], 'createdAt': int(time.time() * 1000),
-                               'cwd': str(self.workspace), 'context': {
-                                   'prompt': request['question'], 'addedFiles': [], 'fileAttachments': [],
-                                   'ideContext': None, 'imageAttachments': [], 'workspaceRoots': [str(self.workspace)]}}
-                    result = desktop.steer_turn({'threadId': thread_id, 'clientUserMessageId': client_id,
-                                                 'input': [{'type': 'text', 'text': prompt, 'text_elements': []}],
-                                                 'additionalContext': params['additionalContext']}, restore)
+                    result = desktop.steer_turn(params, restore)
                 else:
                     result = server.request('turn/steer', params, timeout=20)
             except Exception as error:
-                value = str(error).lower()
-                if 'no active turn' in value or 'expected active turn' in value or 'turn id mismatch' in value or 'active turn already ended' in value:
-                    self._source_rejected(request, confirmed=True)
-                    raise HostError('The answer finished or changed before steering. Your message was not automatically queued; send it as a follow-up.') from error
+                # Never infer delivery from the text of an exception. The
+                # original answer has a separate admission and cache pin.
+                if (desktop and isinstance(error, DesktopIPCError) and not error.outcome_unknown
+                        or not desktop and rpc_rejected(error, 'turn/steer')):
+                    request['_may_have_submitted'] = False
+                    raise HostError('Codex rejected this steering message. It was not sent or queued.') from error
                 raise HostError('Codex did not confirm this steering message. It may already have been received; check the conversation before retrying. It was not automatically resent or queued.') from error
             accepted_turn = result.get('turnId')
             if not isinstance(accepted_turn, str) or not accepted_turn or len(accepted_turn) > 200 or not desktop and accepted_turn != turn_id:
@@ -1765,6 +1798,7 @@ class NativeHost:
             try:
                 self.active_provider = request.get('providerId')
                 if request['op'] == 'ask':
+                    self._check_before_submission()
                     try:
                         self.prepare_project_context(request)
                     except ProjectContextError:
@@ -1777,10 +1811,10 @@ class NativeHost:
                     message = ''
                     if request['op'] == 'provider-save':
                         self.profiles.save(request['profile'])
-                        message = 'API connection saved on this Mac.'
+                        message = 'API connection saved on this computer.'
                     elif request['op'] == 'provider-delete':
                         self.profiles.delete(request['providerId'])
-                        message = 'API connection removed. Saved conversations remain on this Mac.'
+                        message = 'API connection removed. Saved conversations remain on this computer.'
                     elif request['op'] == 'provider-test':
                         models = self.profiles.test(request['providerId'])
                         message = ('API connection verified; %s models listed. No question or project content was sent.' % len(models)) if models else 'The API endpoint responded with an empty model list. The configured model has not been verified; no question or project content was sent.'
@@ -1827,21 +1861,21 @@ class NativeHost:
                         self.server.request("turn/interrupt", {"threadId": self.active_thread, "turnId": self.active_turn}, timeout=5)
                     except Exception:
                         self.server.close()
-                # Invalid-request/invalid-params replies explicitly reject the
-                # start. A timeout, disconnect or server error is not this proof.
+                # A preflight failure is safe to roll back even when there is
+                # no pinned snapshot. Once submission begins, a disconnect or
+                # timeout is ambiguous. Only an explicit refusal is conclusive.
                 route_rejected = isinstance(error, ConversationUnavailable)
-                start_rejected = (request['op'] == 'ask' and not self.active_turn
-                                  and isinstance(error, AppServerRPCError)
-                                  and error.method == 'turn/start' and error.code in (-32600, -32602))
-                rejected = (route_rejected or source_rejected or start_rejected
-                            or isinstance(error, (AccessModeUnavailable, APIPreflightError)))
+                rejected = (request['op'] == 'ask' and not self.active_turn
+                            and (not request.get('_may_have_submitted') or rpc_rejected(error, 'turn/start')))
                 self._source_rejected(request, confirmed=rejected)
                 self.emit(request["id"], "error", message=safe_error(error),
-                          **({'conversationId': self.active_thread} if start_rejected and self.active_thread else {}),
+                          **({'conversationId': self.active_thread} if rejected and self.active_thread
+                             and not self.active_provider and not route_rejected else {}),
                           **({'errorCode': 'desktop_unavailable', 'conversationId': error.thread_id} if route_rejected else {}),
                           **({'errorCode': 'source_unavailable'} if source_rejected else {}),
                           **({'errorCode': 'auth_required'} if isinstance(error, AntigravityPreflightError) and error.auth_required else {}),
-                          **({'notAccepted': True} if rejected else {}))
+                          **({'notAccepted': True} if rejected else {}),
+                          **({'cancelled': True} if rejected and self.cancelled.is_set() else {}))
             finally:
                 # Pre-dispatch validation/cancellation can release only a
                 # provisional pin. Accepted/unknown outcomes survive restart.
@@ -2099,17 +2133,17 @@ class NativeHost:
 
     def check_sync(self, request, sync):
         if sync['remoteState'] == 'active':
-            raise HostError('Codex is still answering in this conversation. Wait for the desktop answer to finish; messages will continue to sync.')
+            raise ConversationChanged('Codex is still answering in this conversation. Wait for the desktop answer to finish; messages will continue to sync.')
         if sync['remoteState'] != 'idle':
-            raise HostError('The latest Codex conversation state could not be confirmed. Refresh the conversation before sending.')
+            raise ConversationChanged('The latest Codex conversation state could not be confirmed. Refresh the conversation before sending.')
         if 'expectedSyncRevision' in request and request['expectedSyncRevision'] != sync['syncRevision']:
-            raise HostError('New messages arrived from Codex. Let the conversation sync, then send your question again.')
+            raise ConversationChanged('New messages arrived from Codex. Let the conversation sync, then send your question again.')
 
     def ask(self, request):
         # The worker owns the project lock here. A browser's earlier history
         # read may predate another window's new-chat/select operation.
         if 'expectedConversationId' in request and self.store.read(request) != request['expectedConversationId']:
-            raise HostError('The active conversation changed in another window. Reload the conversation and send the question again.')
+            raise ConversationChanged('The active conversation changed in another window. Reload the conversation and send the question again.')
         self.pending_history = None
         try:
             self._ask(request)
@@ -2139,6 +2173,7 @@ class NativeHost:
                         self.server = None
 
     def _ask(self, request):
+        self._check_before_submission()
         settings = request["settings"]
         mode = settings.get('accessMode', 'project')
         cwd = self.workspace
@@ -2148,11 +2183,10 @@ class NativeHost:
             cwd = self.store.root.parent / 'codex-workspace' / self.store.key(request)
             private_directory(cwd)
         server = self.connect(fresh=True, access_mode=mode, cwd=cwd)
+        self._check_before_submission()
         if not self.account(server):
             raise HostError("Open Codex and sign in before sending a question.")
-        if self.cancelled.is_set():
-            self.emit(request["id"], "done", text="", cancelled=True)
-            return
+        self._check_before_submission()
         instructions = access_instructions(mode)
         if mode == 'project' and settings["instructions"]:
             instructions += "\nUser project style preferences (only within the read-only scope above):\n" + settings["instructions"]
@@ -2162,15 +2196,23 @@ class NativeHost:
         existing = self.store.read(request)
         if existing:
             self.check_sync(request, self.refresh_history(request, self.store.conversation(request, existing), server))
-            if mode == 'full':
-                params.update(local_resume_access(server, cwd))
             params.update({"threadId": existing, "excludeTurns": True})
+            def resume_params(connection):
+                # A fresh connection can resolve a named profile instead of
+                # the old sandbox (or vice versa). Never mix the two policies.
+                if mode == 'full':
+                    return {**params, **local_resume_access(connection, cwd)}
+                return params
+
+            opening = resume_params(server)
+            self._check_before_submission()
             try:
                 # For paginated threads resume acquires Codex's cross-process
                 # writer lock. Never bypass, delete, or steal another writer.
-                result = server.request("thread/resume", params)
+                result = server.request("thread/resume", opening)
             except HostError as error:
                 if writer_conflict(error):
+                    self._check_before_submission()
                     try:
                         # The legacy follower RPC cannot change the owner's
                         # search routing, integrations or environment. Do not
@@ -2183,14 +2225,16 @@ class NativeHost:
                         # while owner discovery runs. Re-open the same thread once
                         # using the ordinary lock protocol, before submitting text.
                         self.desktop_routed = False
+                        self._check_before_submission()
                         server = self.connect(fresh=True, access_mode=mode, cwd=cwd)
+                        self._check_before_submission()
                         if not self.account(server):
                             raise HostError('Finish signing in to Codex, then check the connection again. No question was sent.')
                         self.check_sync(request, self.refresh_history(request, self.store.conversation(request, existing), server))
-                        if mode == 'full':
-                            params.update(local_resume_access(server, cwd))
+                        opening = resume_params(server)
+                        self._check_before_submission()
                         try:
-                            result = server.request('thread/resume', params)
+                            result = server.request('thread/resume', opening)
                         except HostError as recovery_error:
                             if writer_conflict(recovery_error):
                                 if mode != 'project':
@@ -2207,6 +2251,7 @@ class NativeHost:
             # Another writer may have completed a turn between our first read
             # and acquiring ownership. Resume loaded fresh context; verify the
             # browser has seen that same history before starting a new turn.
+            self._check_before_submission()
             self.check_sync(request, self.refresh_history(request, self.store.conversation(request, existing), server))
         else:
             self.check_sync(request, {'remoteState': 'idle', 'syncRevision': self.store.sync_revision(request, None, 'idle')})
@@ -2214,10 +2259,16 @@ class NativeHost:
                 params["environments"] = []
             if self.project_id:
                 params["projectId"] = self.project_id
+            self._check_before_submission()
             result = server.request("thread/start", params)
         thread_id = result.get("thread", {}).get("id")
         if existing and thread_id != existing:
             raise HostError('Codex resumed an unexpected conversation. No question was sent.')
+        # Bind the validated thread before any remaining turn checks. A
+        # rejected first question can then reuse this empty thread on retry.
+        self.store.write(request, thread_id)
+        self.active_thread = thread_id
+        self._check_before_submission()
         # Updating developerInstructions on thread/resume does not replace the
         # developer message already persisted in an older conversation. Refresh
         # it at the turn boundary, just as the Desktop-owner path does. Preserve
@@ -2228,7 +2279,6 @@ class NativeHost:
             raise HostError('Codex did not provide the current model. No question was sent. Check the local connection and retry.')
         if effort is not None and (not isinstance(effort, str) or effort not in EFFORTS):
             raise HostError('Codex returned an unsupported reasoning setting. No question was sent.')
-        self.store.write(request, thread_id)
         conversation = self.store.conversation(request, thread_id)
         if not conversation['named']:
             try:
@@ -2236,9 +2286,10 @@ class NativeHost:
             except Exception:
                 pass  # Naming is optional; history and Q&A remain usable.
             self.store.mark_named(request, thread_id)
-        self.active_thread = thread_id
+        self._check_before_submission()
         if request.get('snapshotId'):
             self.verify_project_reader(server, thread_id)
+            self._check_before_submission()
         turn_params = {"threadId": thread_id, "input": [{"type": "text", "text": request['question']}],
                        "additionalContext": additional_context(request),
                        **turn_access(mode),
@@ -2249,7 +2300,7 @@ class NativeHost:
             turn_params["model"] = settings["model"]
         if settings["effort"]:
             turn_params["effort"] = settings["effort"]
-        self._source_dispatched(request)
+        self._begin_submission(request)
         result = server.request("turn/start", turn_params)
         turn_id = result.get("turn", {}).get("id")
         if not isinstance(turn_id, str) or not turn_id or len(turn_id) > 200:
@@ -2348,7 +2399,6 @@ class NativeHost:
         """Submit once through the existing owner; its writer never moves."""
         self.desktop_routed = True
         ipc = None
-        attempted = False
         try:
             try:
                 ipc = self.desktop_factory()
@@ -2357,25 +2407,29 @@ class NativeHost:
                 # resume may be retried, never a dispatched start.
                 raise DesktopOwnerUnavailable(str(error)) from error
             self.desktop = ipc
+            self._check_before_submission()
             if not ipc.discover_owner(thread_id):
                 raise DesktopOwnerUnavailable('The conversation owner is not available in Codex Desktop.')
+            self._check_before_submission()
             if request.get('snapshotId'):
                 self.verify_desktop_reader_startup(server, ipc)
-            owner_settings = ipc.read_model_settings() or {}
+                self._check_before_submission()
+            owner_settings = ipc.read_model_settings()
+            self._check_before_submission()
+            if not isinstance(owner_settings, dict):
+                owner_settings = {}
             settings = request['settings']
             model = settings['model'] or owner_settings.get('model')
             effort = settings['effort'] or owner_settings.get('reasoningEffort')
             if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,120}', model):
                 raise HostError('Codex Desktop did not provide the current model. Select a model in Codex Assistant settings.')
-            if effort is not None and effort not in EFFORTS:
+            if effort is not None and (not isinstance(effort, str) or effort not in EFFORTS):
                 raise HostError('Codex Desktop returned an unsupported reasoning setting.')
             ipc.follow()
             # Recheck after finding the owner. Desktop also rejects a contextual
             # submission if another turn starts before its admission finishes.
             self.check_sync(request, self.refresh_history(request, self.store.conversation(request, thread_id), server))
-            if self.cancelled.is_set() or self.closed.is_set():
-                self.emit(request['id'], 'done', text='', cancelled=True)
-                return
+            self._check_before_submission()
             client_id = str(uuid.uuid4())
             # The displayed user item is just the question. Manuscript material
             # is a distinct, explicitly untrusted AppServer context fragment.
@@ -2388,8 +2442,7 @@ class NativeHost:
                       'collaborationMode': {'mode': 'default', 'settings': {'model': model, 'reasoning_effort': effort or None,
                                                                          'developer_instructions': instructions}}}
             context = {'inheritThreadSettings': False, 'useAppServerPermissionDefault': False, 'usePermissionSelection': False}
-            self._source_dispatched(request)
-            attempted = True
+            self._begin_submission(request)
             result = ipc.start_turn(params, context=context)
             turn_id = result.get('turn', {}).get('id')
             if not isinstance(turn_id, str) or not turn_id or len(turn_id) > 200:
@@ -2502,10 +2555,13 @@ class NativeHost:
         except DesktopIPCError as error:
             if error.outcome_unknown:
                 raise HostError('Codex may already have received this question. It was not sent again. Check the synchronized conversation before retrying.') from error
-            if not attempted:
+            if not request.get('_may_have_submitted'):
                 raise ConversationUnavailable(thread_id, 'Could not connect to this conversation in Codex Desktop. '
                                                + safe_error(error) + ' No question was sent.') from error
-            self._source_rejected(request, confirmed=True)
+            # DesktopIPC distinguishes a local/router refusal from a lost
+            # acknowledgement. Never roll back an already confirmed turn.
+            if not self.active_turn:
+                request['_may_have_submitted'] = False
             raise HostError('Could not connect to this conversation in Codex Desktop. ' + safe_error(error)) from error
         finally:
             with self.steer_lock:

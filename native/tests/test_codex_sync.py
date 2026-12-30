@@ -134,6 +134,19 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(user['text'],'Edited question')
         self.assertNotIn('selection',user);self.assertNotIn('answerQuote',user)
 
+    def test_refreshing_first_question_preserves_steering_identity_and_both_citations(self):
+        value = turn('steered', 'Initial question', 'Draft', 'inProgress')
+        value['items'].insert(1, {'type': 'userMessage', 'content': [{'type': 'text', 'text': 'Follow up'}]})
+        self.world.turns = [value]
+        selection, quote = request()['selection'], {'text': 'Quoted answer'}
+        self.store.record(request(), THREAD, 'steered:user', 'user', 'Initial question', created=10000)
+        self.store.record(request(), THREAD, 'steered:user:1', 'user', 'Follow up', selection, 10000, answer_quote=quote)
+        saved = self.store.page(request())['messages'][1]
+        self.assertEqual(self.sync()['messages'][1], saved)
+        value.update(status='completed', completedAt=11)
+        value['items'][-1]['text'] = 'Final'
+        self.assertEqual(self.sync()['messages'][1], saved)
+
     def test_annotation_wrapper_sync_is_compact_but_preserves_question_and_quote(self):
         wrapped = envelope(question='Actual follow-up')
         self.world.turns = [turn('annotation', wrapped, 'Answer')]
@@ -222,6 +235,7 @@ class SyncTests(unittest.TestCase):
         self.native.handle(request(expectedConversationId=THREAD, expectedSyncRevision=page['syncRevision']))
         event = self.messages.wait('error')
         self.assertIn('still answering', event['message'])
+        self.assertTrue(event['notAccepted'])
         self.assertFalse(any(method in ('thread/resume', 'turn/start', 'turn/interrupt') for server in self.world.instances for method, _ in server.calls))
 
     def test_idle_desktop_writer_conflict_is_not_stolen_or_retried(self):
@@ -243,6 +257,7 @@ class SyncTests(unittest.TestCase):
         self.world.before_resume = lambda: self.world.turns.append(turn('raced', 'New desktop question', 'Answer', timestamp=20))
         self.native.handle(request(expectedConversationId=THREAD, expectedSyncRevision=page['syncRevision']))
         error = self.messages.wait('error'); self.assertIn('New messages arrived', error['message'])
+        self.assertTrue(error['notAccepted'])
         self.assertIsNone(self.world.owner)
         self.assertFalse(self.world.contexts)
         refreshed = self.sync(); self.assertEqual(len(refreshed['messages']), 4)
@@ -281,7 +296,7 @@ class SyncTests(unittest.TestCase):
         self.world.turns = [turn('legacy', 'Question', 'Answer')]; self.world.mode = 'legacy'
         page = self.sync(); self.assertEqual(page['remoteState'], 'unknown')
         self.native.handle(request(expectedConversationId=THREAD, expectedSyncRevision=page['syncRevision']))
-        self.messages.wait('error')
+        self.assertTrue(self.messages.wait('error')['notAccepted'])
         self.assertFalse(any(method in ('thread/resume', 'turn/start') for server in self.world.instances for method, _ in server.calls))
 
 

@@ -210,7 +210,9 @@ class HistoryHostTests(unittest.TestCase):
         for expected in (None, OTHER):
             identifier = 'expect-' + ('empty' if expected is None else 'other')
             self.native.handle(request(id=identifier, expectedConversationId=expected))
-            self.assertIn('changed in another window', self.messages.wait('error', identifier)['message'])
+            error = self.messages.wait('error', identifier)
+            self.assertIn('changed in another window', error['message'])
+            self.assertTrue(error['notAccepted'])
             self.assertEqual(self.server.calls, [])
         self.native.handle(request(id='matching', expectedConversationId=THREAD))
         self.messages.wait('done', 'matching')
@@ -443,7 +445,9 @@ class HistoryHostTests(unittest.TestCase):
             for value in (request(id='blocked-send'), history('new-chat', id='blocked-new'),
                           history('history-select', id='blocked-select', conversationId=OTHER)):
                 self.native.handle(value)
-                self.assertIn('busy in another window', self.messages.wait('error', value['id'])['message'])
+                error = self.messages.wait('error', value['id'])
+                self.assertIn('busy in another window', error['message'])
+                self.assertEqual(error.get('notAccepted', False), value['op'] == 'ask')
             self.assertEqual(self.native.store.read(request()), THREAD)
             # A different project is independent even in the same account.
             self.native.handle(history(id='other-project', projectId='fedcba987654321001234567'))

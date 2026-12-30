@@ -12,6 +12,7 @@ from ctypes import wintypes as w
 import os
 from pathlib import Path
 import platform
+import stat
 import threading
 import time
 
@@ -24,6 +25,10 @@ _api = None
 
 class WindowsDesktopError(OSError):
     pass
+
+
+class NamedPipeUnavailable(WindowsDesktopError):
+    """No listener existed when opening the local pipe, before any IPC."""
 
 
 class _Overlapped(ctypes.Structure):
@@ -67,6 +72,9 @@ def _win():
     a = ctypes.WinDLL('advapi32', use_last_error=True)
     specs = {
         'CreateFileW': ([w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE),
+        'GetDriveTypeW': ([w.LPCWSTR], w.UINT),
+        'LockFileEx': ([w.HANDLE, w.DWORD, w.DWORD, w.DWORD, w.DWORD, ctypes.POINTER(_Overlapped)], w.BOOL),
+        'UnlockFileEx': ([w.HANDLE, w.DWORD, w.DWORD, w.DWORD, ctypes.POINTER(_Overlapped)], w.BOOL),
         'WaitNamedPipeW': ([w.LPCWSTR, w.DWORD], w.BOOL),
         'CloseHandle': ([w.HANDLE], w.BOOL),
         'GetNamedPipeServerProcessId': ([w.HANDLE, ctypes.POINTER(w.ULONG)], w.BOOL),
@@ -217,6 +225,51 @@ def verify_pipe_server(handle):
         k.CloseHandle(process)
 
 
+def writer_lock_busy(home, name):
+    """Probe one byte of an existing local writer lock without reading its contents."""
+    import msvcrt
+    from platform_utils import check_components, owned_by_user
+
+    k, _ = _win()
+    if len(home.drive) != 2 or k.GetDriveTypeW(home.anchor) != 3:  # DRIVE_FIXED
+        return None
+    locks = home / 'thread-writer-locks'
+    path = locks / name
+    try:
+        check_components(path)
+        if not all(parent.is_dir() and owned_by_user(parent) for parent in (home, locks)):
+            return None
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            return None
+        # GENERIC_READ, share read/write/delete, OPEN_EXISTING, OPEN_REPARSE_POINT.
+        # A sharing or access error is inconclusive, not evidence of a writer.
+        handle = k.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+        if handle == INVALID_HANDLE:
+            return None
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            k.CloseHandle(handle)
+            raise
+        try:
+            if not os.path.samestat(entry, os.fstat(fd)) or not owned_by_user(fd):
+                return None
+            ov = _Overlapped()
+            # Shared + LOCKFILE_FAIL_IMMEDIATELY conflicts only with an exclusive writer.
+            if not k.LockFileEx(handle, 1, 0, 1, 0, ctypes.byref(ov)):
+                return True if ctypes.get_last_error() == 33 else None  # ERROR_LOCK_VIOLATION
+            k.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov))
+            return False
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return None
+
+
 class NamedPipeSocket:
     """Socket-like byte transport with cancellable reads and no impersonation."""
     def __init__(self, path=PIPE_PATH, timeout=5):
@@ -231,7 +284,10 @@ class NamedPipeSocket:
             handle = k.CreateFileW(PIPE_PATH, 0xC0000000, 0, None, 3, 0x40110000, None)
             if handle != INVALID_HANDLE:
                 break
-            if ctypes.get_last_error() != 231 or time.monotonic() >= deadline:
+            error = ctypes.get_last_error()
+            if error in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                raise NamedPipeUnavailable('Desktop coordination named pipe is missing.')
+            if error != 231 or time.monotonic() >= deadline:
                 raise _error('Desktop coordination named pipe is not available')
             k.WaitNamedPipeW(PIPE_PATH, max(1, int((deadline - time.monotonic()) * 1000)))
         self._handle = handle

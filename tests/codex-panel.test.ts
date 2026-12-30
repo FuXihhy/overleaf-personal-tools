@@ -332,6 +332,7 @@ describe('Codex Assistant in the Overleaf rail', () => {
   it('uses the saved preference for Enter and leaves IME confirmation and Shift+Enter unsent',async()=>{
     const queue=vi.fn(async()=>{}),steer=vi.fn(async()=>{});remount({onQueue:queue,onSteer:steer});nativeRail();await flush();panel.open();panel.setBusy(true);panel.setSteering(true);
     const input=document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!;input.value='正在转换';
+    input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:229,bubbles:true}));
     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}));input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true}));expect(queue).not.toHaveBeenCalled();expect(steer).not.toHaveBeenCalled();
     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();expect(queue).toHaveBeenCalledWith('正在转换',undefined,undefined);
     settings.busyMessageBehavior='steer';panel.update();input.value='Clarify the proof';input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();expect(steer).toHaveBeenCalledWith('Clarify the proof',undefined,undefined);
@@ -426,6 +427,7 @@ describe('Codex Assistant in the Overleaf rail', () => {
     const input = document.querySelector<HTMLTextAreaElement>('#opt-codex-panel textarea')!; input.value = 'Question';
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }));
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }));
     expect(send).not.toHaveBeenCalled();
     document.querySelector<HTMLButtonElement>('[aria-label="Remove selected passage"]')!.click();
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -670,6 +672,7 @@ describe('Codex Assistant in the Overleaf rail', () => {
     const editor=()=>document.querySelector<HTMLTextAreaElement>('.opt-codex-queue-question')!;
     const commit=()=>document.querySelector<HTMLButtonElement>('.opt-codex-queued-controls button:last-child')!.click();
     edit();expect(editor().value).toBe('First in line');
+    editor().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',keyCode:229}));expect(editor()).not.toBeNull();
     editor().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));expect(editor()).toBeNull();
     expect(save).not.toHaveBeenCalled();edit();
     editor().value='Amended';editor().dispatchEvent(new Event('input'));panel.setBusy(false);
@@ -692,6 +695,8 @@ describe('Codex Assistant in the Overleaf rail', () => {
     expect(open.disabled).toBe(false);open.click();await flush();
     expect(document.querySelector('.opt-codex-history-actions')).toBeNull();
     const search=document.querySelector<HTMLInputElement>('.opt-codex-history-search')!;
+    search.value='正在转换';search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:229}));await flush();
+    expect(document.querySelectorAll('.opt-codex-conversation')).toHaveLength(3);
     for(const [query,title] of [['NAME','Renamed'],['note','B'],['text','C']]){
       search.value=query;search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));await flush();
       expect(document.querySelectorAll('.opt-codex-conversation')).toHaveLength(1);

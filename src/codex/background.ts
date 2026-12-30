@@ -26,12 +26,21 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
       try { native?.disconnect(); } catch { /* Already closed. */ }
       try { port.disconnect(); } catch { /* Already closed. */ }
     };
+    const failConnection = (message: string, failedBeforePost?: string) => {
+      // A shared port may hold both a dispatched turn and a follow-up still
+      // reading settings. Losing the reply to the former proves nothing.
+      for (const [id,entry] of pending) {
+        const unsent = (entry.op === 'ask' || entry.op === 'steer') && (entry.checkingAccess || id === failedBeforePost);
+        send({ id, type: 'error', message: message.slice(0,1000), ...(unsent ? {notAccepted:true} : {}) });
+      }
+      stop();
+    };
     connections.add(stop);
     port.onDisconnect.addListener(() => { void runtime.lastError; stop(); });
     port.onMessage.addListener(async raw => {
       const data = record(raw);
       if (!validCodexRequest(raw) || raw.projectId !== projectId) {
-        if (typeof data?.id === 'string' && /^[\w-]{1,100}$/.test(data.id)) send({ id: data.id, type: 'error', message: 'Invalid Codex request or project.' });
+        if (typeof data?.id === 'string' && /^[\w-]{1,100}$/.test(data.id)) send({ id: data.id, type: 'error', notAccepted: true, message: 'Invalid Codex request or project.' });
         return;
       }
       if (ended || pending.has(raw.id)) return;
@@ -45,18 +54,21 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
         if (cancelledAsk) { send({id:raw.id,type:'done'}); return; }
       }
       if (['ask', 'new-chat', 'history-select'].includes(raw.op) && projectTurns.has(projectId)) {
-        send({ id: raw.id, type: 'error', message: 'This project is already answering in another request. Stop it or wait before starting another conversation.' }); return;
+        send({ id: raw.id, type: 'error', notAccepted: true, message: 'This project is already answering in another request. Stop it or wait before starting another conversation.' }); return;
       }
       if (pending.size >= 4 || raw.op === 'ask' && [...pending.values()].some(p => p.op === 'ask')) {
-        send({ id: raw.id, type: 'error', message: 'A Codex request is already running.' }); return;
+        send({ id: raw.id, type: 'error', notAccepted: true, message: 'A Codex request is already running.' }); return;
       }
       try {
         const timer = setTimeout(() => {
-          if (raw.op.startsWith('source-')) {
+          if (entry.checkingAccess && (entry.op === 'ask' || entry.op === 'steer')) {
+            release(raw.id);
+            send({ id: raw.id, type: 'error', notAccepted: true, message: 'Codex request timed out.' });
+          } else if (raw.op.startsWith('source-')) {
             // A queued context upload must not terminate an unrelated active
             // answer on this shared connection. Late upload ACKs are ignored.
             release(raw.id); send({ id: raw.id, type: 'error', message: 'Project source synchronization timed out. The question was not sent.' });
-          } else { send({ id: raw.id, type: 'error', message: 'Codex request timed out.' }); stop(); }
+          } else failConnection('Codex request timed out.');
         }, raw.op === 'ask' ? 590_000 : 55_000);
         const mode = codexAccessMode(raw.settings);
         // Recheck the destination at the last handoff. Another tab can change
@@ -72,7 +84,9 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
           // close retires this exact entry, even if its id is later reused.
           const saved = await loadCodexSettings(projectId,raw.accountId).catch(()=>undefined);
           if (ended || pending.get(raw.id) !== entry) return;
-          if (mode !== 'project' && (!raw.settings?.enabled || !saved?.enabled || codexAccessMode(saved) !== mode)) {
+          // Match the captured mode in both directions. Status checks don't carry turn settings.
+          const modeChanged = !raw.providerId && raw.settings && codexAccessMode(saved) !== mode;
+          if (modeChanged || (mode !== 'project' && (!raw.settings?.enabled || !saved?.enabled))) {
             release(raw.id);
             send({id:raw.id,type:'error',notAccepted:true,errorCode:'access_unverified',
               message:'Access mode could not be verified. Review the project settings before sending again.'});
@@ -98,13 +112,14 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
           });
           native.onDisconnect.addListener(() => {
             const reason = runtime.lastError?.message || 'The local Codex helper disconnected.';
-            for (const id of pending.keys()) send({ id, type: 'error', message: reason.slice(0, 1000) });
-            stop();
+            failConnection(reason);
           });
         }
         native.postMessage(raw);
       } catch (error) {
-        send({ id: raw.id, type: 'error', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) }); stop();
+        // Connection setup or a synchronous postMessage failure concerns
+        // this request only. Other requests may already have reached native.
+        failConnection(error instanceof Error ? error.message : String(error), raw.id);
       }
     });
   };

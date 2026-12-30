@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 MAX_MESSAGE = 10 * 1024 * 1024
 MAX_FILE = 2 * 1024 * 1024
 MAX_SOURCE = 8 * 1024 * 1024
@@ -41,11 +41,50 @@ class HostError(Exception):
     pass
 
 
+def preferences(values):
+    if not isinstance(values, dict):
+        return {}
+    result = {key: values[key] for key in ('preview', 'completion') if type(values.get(key)) is bool}
+    for key, choices in [('previewEngine', ('tex', 'mathjax')), ('texCompiler', COMPILERS)]:
+        if values.get(key) in choices:
+            result[key] = values[key]
+    return result
+
+
+def windows_preference_path(home, project_id=None):
+    from platform_utils import support_directory
+    if project_id is not None and (not isinstance(project_id, str) or not re.fullmatch(r'[a-f0-9]{24}', project_id)):
+        raise ValueError('Expected a 24-digit hexadecimal Overleaf project ID.')
+    return support_directory(home) / 'preview-settings' / ((project_id or 'defaults') + '.json')
+
+
+def windows_preferences(home, project_id=None):
+    from platform_utils import check_components, is_private
+    path = windows_preference_path(home, project_id)
+    try:
+        check_components(path)
+        if not path.exists() or not is_private(path.parent):
+            return {}
+        with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096
+                    or not is_private(stream.fileno(), info)):
+                return {}
+            raw = stream.read(4097)
+            return preferences(json.loads(raw)) if len(raw) <= 4096 else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
 def personal_tools_settings(project_id, home=None):
     """Read only this active module's four preview/completion choices."""
-    if sys.platform != 'darwin' or not isinstance(project_id, str) or not re.fullmatch(r'[a-f0-9]{24}', project_id):
+    if not isinstance(project_id, str) or not re.fullmatch(r'[a-f0-9]{24}', project_id):
         return {}
     home = Path.home() if home is None else home
+    if sys.platform == 'win32':
+        return {'defaults': windows_preferences(home), 'project': windows_preferences(home, project_id)}
+    if sys.platform != 'darwin':
+        return {}
     library = Path('Library/Application Support/Personal Tools/ProjectLibrary')
     source = Path('Desktop/Code/Personal Tools/Projects/Overleaf')
 
@@ -80,15 +119,6 @@ def personal_tools_settings(project_id, home=None):
                 return value
         finally:
             os.close(parent)
-
-    def preferences(values):
-        if not isinstance(values, dict):
-            return {}
-        result = {key: values[key] for key in ('preview', 'completion') if type(values.get(key)) is bool}
-        for key, choices in [('previewEngine', ('tex', 'mathjax')), ('texCompiler', COMPILERS)]:
-            if values.get(key) in choices:
-                result[key] = values[key]
-        return result
 
     try:
         active = library / '已安装/overleaf'

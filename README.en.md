@@ -2,6 +2,10 @@
 
 [简体中文](README.md) | **English**
 
+**macOS 0.12.38** · [Download the extension and matching source](https://github.com/FuXihhy/overleaf-personal-tools/releases/tag/v0.12.38) · [Upgrade](docs/installation.md#5-更新) · [Shared fixes and macOS verification (Chinese)](docs/mac-sync-0.12.38.md)
+
+**Windows 0.12.37** · [Download the extension and matching source](https://github.com/FuXihhy/overleaf-personal-tools/releases/tag/v0.12.37-windows) · [Upgrade and local preferences](docs/windows.md) · [Sync log and test coverage](docs/windows-sync-0.12.37.md)
+
 A Chrome extension that adds project-aware command completion, formula previews, and manuscript Q&A to Overleaf. It supports both the English and Chinese Overleaf sites. Its settings appear under **Settings → Extension**, and the interface follows the site's language and theme.
 
 This is an independent, unofficial tool with no affiliation with or endorsement from Overleaf, OpenAI, or any API provider. It is currently distributed through GitHub as source code and an unpacked extension; it is not listed in the Chrome Web Store.

@@ -1,6 +1,6 @@
 # Chrome Web Store preparation record
 
-Last updated: 2026-12-30
+Last updated: 2026-12-31
 
 ## Distribution status
 
@@ -25,6 +25,10 @@ Version 0.12.28 adds user-initiated copy buttons at both ends of assistant code 
 Version 0.12.29 lets users rename conversations and keep private notes in project history. These fields use existing local extension storage, keyed by Overleaf account, project, provider and conversation. Saving a blank field removes that override. The extension does not include the fields in model requests or send them to the native helper. No permissions were added.
 
 Version 0.12.31 adds an optional Antigravity connection via the separately installed official CLI. It uses existing native messaging permissions. The CLI manages login and can retain conversation records. Selecting Antigravity sends questions, preferences, quotes, recent turns and the selected context (including all project text in project mode) to that service upon submission.
+
+Version 0.12.38 (2026-12-31) incorporates the Windows fixes into the shared extension. It checks conversation identity and access settings before submission, preserves unsent drafts and distinguishes refused requests from uncertain delivery. This update adds no permissions, remote endpoints or stored data categories.
+
+Version 0.12.37 for Windows (2026-12-30) uses the existing native messaging permission to query optional local preview preferences for the current project. The helper receives the verified project ID and returns only four preview and completion options. No new Chrome permissions or remote endpoints were added.
 
 Version 0.12.36 (2026-12-30) supports labelled relations from extarrows and extpfeil, preserves physics operator delimiters and fixes bundled matrix previews. This release adds no permissions, storage or external requests.
 

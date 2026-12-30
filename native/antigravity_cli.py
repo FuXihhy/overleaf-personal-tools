@@ -42,8 +42,13 @@ def _executable():
         roots.insert(0, Path(os.environ['LOCALAPPDATA']) / 'agy' / 'bin')
     elif os.name != 'nt':
         roots.extend([Path('/opt/homebrew/bin'), Path('/usr/local/bin')])
-    roots.extend(Path(d) for d in os.get_exec_path() if d and Path(d).is_absolute())
+    for directory in os.get_exec_path():
+        if os.name == 'nt':
+            directory = directory.strip().strip('"')
+        roots.append(Path(directory))
     for root in roots:
+        if not root.is_absolute():
+            continue
         path = root / name
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
@@ -74,20 +79,17 @@ def _failure(error):
     return AntigravityError(_FAILED)
 
 
-def _kill(process):
+def _kill(process, job):
+    # A Windows Job still owns descendants after the original CLI exits.
+    if job is not None:
+        job.close()
+        return
     # Do not reap the group leader until any children holding pipes are stopped.
     if process.returncode is not None:
         return
     try:
-        if os.name == 'nt':
-            # The embedded CLI server is a child process. Never kill by name.
-            taskkill = Path(os.environ['SystemRoot']) / 'System32' / 'taskkill.exe'
-            subprocess.run([str(taskkill), '/PID', str(process.pid), '/T', '/F'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=3)
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (KeyError, OSError, subprocess.TimeoutExpired):
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
         pass
     if process.poll() is None:
         process.kill()
@@ -110,7 +112,13 @@ class AntigravityConnection:
     def _run(self, args, receive, *, payload=None, timeout=20):
         if self._stopped():
             raise AntigravityError('Antigravity request stopped.')
-        flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
+        job = None
+        if os.name == 'nt':
+            from windows_desktop import ProcessJob
+            # CREATE_SUSPENDED prevents child processes escaping before assignment.
+            flags = {'creationflags': subprocess.CREATE_NO_WINDOW | 0x4}
+        else:
+            flags = {'start_new_session': True}
         with tempfile.TemporaryDirectory(prefix='opt-agy-') as cwd:
             try:
                 process = subprocess.Popen([self.cli, '--no-server', *args], cwd=cwd, env=_environment(),
@@ -118,10 +126,21 @@ class AntigravityConnection:
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **flags)
             except OSError:
                 raise AntigravityError(_MISSING) from None
+            if os.name == 'nt':
+                try:
+                    job = ProcessJob(process, suspended=True)
+                except Exception:
+                    process.kill()
+                    process.wait(timeout=2)
+                    process.stdout.close()
+                    if process.stdin:
+                        process.stdin.close()
+                    raise AntigravityError(_FAILED) from None
             # Pipes may be held open by a child even after the CLI exits. Never
             # block the native host on pipe I/O, including on Windows.
             deadline = time.monotonic() + timeout
             finished = threading.Event()
+            sent = threading.Event()
             lines = queue.Queue(maxsize=8)
             limit = 4 * 1024 * 1024
 
@@ -131,7 +150,7 @@ class AntigravityConnection:
                         try:
                             line = process.stdout.readline(limit)
                         except OSError:
-                            line = b''
+                            line = None  # A read error cannot verify the end of the stream.
                         while not finished.is_set():
                             try:
                                 lines.put(line, timeout=0.1)
@@ -144,10 +163,13 @@ class AntigravityConnection:
             def write():
                 try:
                     with process.stdin:
-                        if not self._stopped() and not finished.is_set():
-                            process.stdin.write(payload)
+                        if self._stopped() or finished.is_set():
+                            return
+                        if process.stdin.write(payload) != len(payload):
+                            return
+                    sent.set()  # Includes flushing the buffered pipe on close.
                 except OSError:
-                    pass  # Early exit is checked by the reader.
+                    pass  # A failed write cannot be considered a completed turn.
 
             reader = threading.Thread(target=read, daemon=True)
             reader.start()
@@ -160,14 +182,24 @@ class AntigravityConnection:
                         raise AntigravityError(_TIMEOUT)
                     if eof:
                         try:
-                            return process.wait(timeout=0.1)
+                            code = process.wait(timeout=0.1)
+                            break
                         except subprocess.TimeoutExpired:
                             continue
                     try:
                         line = lines.get(timeout=0.1)
                     except queue.Empty:
                         continue
+                    if line is None:
+                        raise AntigravityError(_FAILED)
                     if not line:
+                        # On POSIX, wait() releases the process-group leader's PID.
+                        # Check for a writer stalled on a descendant's inherited
+                        # stdin first, while _kill can still target our own group.
+                        if job is None and writer and not sent.is_set():
+                            writer.join(timeout=min(0.5, max(0, deadline - time.monotonic())))
+                            if not sent.is_set():
+                                raise AntigravityError(_FAILED)
                         eof = True
                         continue
                     remaining -= len(line)
@@ -178,12 +210,13 @@ class AntigravityConnection:
                     if receive(line.decode('utf-8').rstrip('\r\n')) and payload and not writer:
                         writer = threading.Thread(target=write, daemon=True)
                         writer.start()
-                raise AntigravityError('Antigravity request stopped.')
+                else:
+                    raise AntigravityError('Antigravity request stopped.')
             except (UnicodeError, json.JSONDecodeError, RecursionError):
                 raise AntigravityError(_INVALID) from None
             finally:
                 finished.set()
-                _kill(process)
+                _kill(process, job)
                 if not writer and process.stdin:
                     process.stdin.close()
                 try:
@@ -193,6 +226,9 @@ class AntigravityConnection:
                 reader.join(timeout=0.5)
                 if writer:
                     writer.join(timeout=0.5)
+            if payload and not sent.is_set():
+                raise AntigravityError(_FAILED)
+            return code
 
     def _login(self):
         code = self._run(['login', '--status'], lambda _: None, timeout=10)
@@ -235,13 +271,16 @@ class AntigravityConnection:
         if self.model:
             args.extend(['--model', self.model])
         started = False
-        complete = False
+        tail = None
         chunks = []
 
         def receive(line):
-            nonlocal started, complete
-            if not line.strip() or complete:
+            nonlocal started, tail
+            if not line.strip():
                 return
+            if tail is not None:
+                # One input message must produce exactly one terminal result.
+                raise AntigravityError(_INVALID)
             obj = json.loads(line)
             if not isinstance(obj, dict):
                 raise AntigravityError(_INVALID)
@@ -263,7 +302,8 @@ class AntigravityConnection:
             elif not started:
                 raise AntigravityError(_INVALID)
             elif event == 'step_update':
-                if value.get('step_type') == 'tool' or value.get('subagent_info'):
+                if (value.get('step_type') == 'tool' or value.get('tool_info') is not None
+                        or value.get('subagent_info') is not None):
                     raise AntigravityError('Antigravity requested a tool outside manuscript chat. The reply was stopped.')
                 delta = value.get('text_delta')
                 if value.get('step_type') == 'agent_response' and isinstance(delta, str) and delta:
@@ -275,12 +315,15 @@ class AntigravityConnection:
                     raise AntigravityError(_INVALID)
                 prefix = ''.join(chunks)
                 if answer.startswith(prefix):
-                    if len(answer) > len(prefix):
-                        on_delta(answer[len(prefix):])
-                elif answer.strip() != prefix.strip():
+                    tail = answer[len(prefix):]
+                elif answer.strip() == prefix.strip():
+                    tail = ''
+                else:
                     raise AntigravityError(_INVALID)
-                complete = True
 
         code = self._run(args, receive, payload=payload, timeout=530)
-        if code or not complete:
+        if code or tail is None:
             raise AntigravityError(_FAILED)
+        # Emit any unstreamed suffix only once the input and exit status agree.
+        if tail:
+            on_delta(tail)

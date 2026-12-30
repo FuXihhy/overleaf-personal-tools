@@ -929,6 +929,14 @@ class APIBackend:
             system += '\nOlder conversation turns were omitted to fit the context budget; do not claim to remember them.'
         return [{'role': 'system', 'content': system}] + retained + [{'role': 'user', 'content': prompt}]
 
+    def _stopped_before_record(self, request, new_conversation=None):
+        if not self.host.cancelled.is_set() and not self.host.closed.is_set():
+            return False
+        self.host.emit(request['id'], 'error', notAccepted=True, cancelled=True,
+                       message='Stopped before sending. No message was sent.',
+                       **({'conversationId': new_conversation} if new_conversation else {}))
+        return True
+
     def ask(self, request):
         provider_id = identifier(request.get('providerId'), allow_builtin=True)
         antigravity = provider_id == ANTIGRAVITY_PROVIDER_ID
@@ -966,32 +974,40 @@ class APIBackend:
         with store.lock(request), contextlib.ExitStack() as transport:
             conversation = store.read(request)
             if 'expectedConversationId' in request and request['expectedConversationId'] != conversation:
-                raise APIError('The active conversation changed in another window. Reload it before sending.')
+                raise APIPreflightError('The active conversation changed in another window. Reload it before sending.')
             sync = {'remoteState': 'idle', 'syncRevision': store.sync_revision(request, conversation, 'idle')}
             self.host.check_sync(request, sync)
-            if self.host.cancelled.is_set() or self.host.closed.is_set():
-                self.host.emit(request['id'], 'done', text='', cancelled=True); return
+            if self._stopped_before_record(request):
+                return
             if antigravity:
                 prompt, current_prompt = self._antigravity_prompts(request, snapshot)
                 messages = self._messages(store, request, conversation, current_prompt, antigravity=True)
+                if self._stopped_before_record(request):
+                    return
                 # No manuscript is sent during sign-in and model checks. Keep
                 # the same cancellable connection alive through the actual turn.
                 try:
                     connection = transport.enter_context(self._using(
                         AntigravityConnection(profile['model'], self.host.cancelled)))
+                    if self._stopped_before_record(request):
+                        return
                     connection.preflight()
                 except AntigravityError as error:
                     if not self.host.cancelled.is_set() and not self.host.closed.is_set():
                         raise AntigravityPreflightError(str(error), error.auth_required) from None
-                if self.host.cancelled.is_set() or self.host.closed.is_set():
-                    self.host.emit(request['id'], 'done', text='', cancelled=True)
-                    return
             else:
                 prompt = self._prompt(request)
                 messages = self._messages(store, request, conversation, prompt)
+            if self._stopped_before_record(request):
+                return
             if not conversation:
                 conversation = str(uuid.uuid4()); store.write(request, conversation)
+                if self._stopped_before_record(request, conversation):
+                    return
             turn, created = str(uuid.uuid4()), int(time.time() * 1000)
+            # API conversations are local. Once recording begins a question
+            # may already be durable, even if a later transport step fails.
+            request['_may_have_submitted'] = True
             store.record(request, conversation, turn + ':user', 'user', request['question'], request.get('selection'), created,
                          answer_quote=request.get('answerQuote'))
             self._record_context(store, request, conversation, turn, prompt, '', 'pending', created)

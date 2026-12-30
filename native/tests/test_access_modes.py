@@ -150,6 +150,25 @@ class ModeTurnTests(unittest.TestCase):
         for key in ('config', 'approvalPolicy', 'sandbox', 'environments', 'permissions'):
             self.assertNotIn(key, start)
 
+    def test_full_resume_retry_does_not_merge_old_sandbox_with_new_profile(self):
+        self.store.write(request(), THREAD)
+        self.world.owner = 'desktop'
+        def local_policy(server, cwd):
+            if len(self.world.instances) == 1:
+                return {'sandbox': 'workspace-write', 'approvalPolicy': 'on-request'}
+            self.world.owner = None
+            return {'permissions': ':read-only', 'approvalPolicy': 'never'}
+        with mock.patch.object(host, 'local_resume_access', side_effect=local_policy):
+            self.native.handle(ask('full'))
+            self.messages.wait('done')
+        first, retry = (dict(instance.calls)['thread/resume'] for instance in self.world.instances)
+        self.assertEqual(first['sandbox'], 'workspace-write')
+        self.assertNotIn('permissions', first)
+        self.assertEqual(retry['permissions'], ':read-only')
+        self.assertEqual(retry['approvalPolicy'], 'never')
+        self.assertNotIn('sandbox', retry)
+        self.assertEqual(len(self.world.contexts), 1)
+
     def test_legacy_owner_cannot_silently_change_mode(self):
         self.store.write(request(), THREAD)
         self.world.owner = 'desktop'

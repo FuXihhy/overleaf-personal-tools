@@ -16,6 +16,16 @@ import native_setup
 
 
 class InstallerRepairTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows system code page')
+    def test_installers_read_utf8_manifests_without_utf8_mode(self):
+        for installer in (tex_installer, codex_installer):
+            with self.subTest(host=installer.HOST_NAME):
+                result = subprocess.run([sys.executable, '-X', 'utf8=0', installer.__file__],
+                                        capture_output=True, timeout=10, check=True)
+                prepared = json.loads(result.stdout)
+                self.assertEqual(prepared['action'], 'prepared; no files changed')
+                self.assertEqual(prepared['extensionId'], 'pffppbkokpnfafpechmlambifflkmbbn')
+
     def test_windows_audit_covers_every_installed_module(self):
         root = Path(__file__).resolve().parents[2]
         spec = importlib.util.spec_from_file_location('opt_installation_audit', root / 'scripts/windows-installation-audit.py')
