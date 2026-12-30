@@ -463,8 +463,12 @@ owner, copies a conversation, or resubmits a turn after uncertain delivery.
 
 The optional `conversationRoute` status checks only the active thread registered
 to this account and project in the extension's own history. The helper opens an
-existing, same-user Unix writer lock read-only and immediately releases any
+existing, same-user writer lock read-only and immediately releases any
 shared probe. It never creates a lock or opens Codex history for this check.
+On Windows 0.12.37, the helper checks only fixed local drives and uses a
+nonblocking shared byte-range lock. A missing named pipe before any IPC
+allows the same single resume retry as a missing Unix socket. A rejected
+peer, failed handshake or uncertain delivery never qualifies for that retry.
 Contention triggers bounded, read-only owner discovery without following or
 starting a turn. The status is advisory and scoped by `conversationId`.
 `unlocked` means no contention was observed, `desktop` means a compatible owner

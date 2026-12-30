@@ -1256,7 +1256,7 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
     }
     field.oninput = event => { if (userAction(event)) { trusted = field.value; save.disabled = !trusted.trim(); } };
     field.onkeydown = event => {
-      if (event.isComposing || !userAction(event)) return;
+      if (event.isComposing || event.keyCode === 229 || !userAction(event)) return;
       if (event.key === 'Escape' && !editing.saving) { event.preventDefault(); event.stopPropagation(); finish(); }
     };
     cancel.onclick = event => { if (userAction(event) && !editing.saving) finish(); };
@@ -1460,7 +1460,8 @@ export function mountCodexAssistant(options: CodexPanelOptions) {
   };
   queueResume.onclick=event=>{if(userAction(event))options.onResumeQueue?.();};
   input.oninput=event=>{if(userAction(event))trustedDraft=input.value;updateLabels();};
-  input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) submitCurrent(event); };
+  // Some IMEs still mark the confirmation key as Process (229) at composition boundaries.
+  input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) submitCurrent(event); };
   resize.onpointerdown = beginResize;
   resize.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); applyWidth(width + (event.key === 'ArrowRight' ? 20 : -20) * (position === 'right' ? -1 : 1)); } };
   const observer = new MutationObserver(queueMount), themeObserver = new MutationObserver(updateTheme); let stopLocale = () => {};

@@ -119,8 +119,8 @@ describe('Codex content integration', () => {
     await mocks.panelOptions!.onSend('Read an article',selection);
     expect(mocks.request).toHaveBeenCalledWith('ask',expect.objectContaining({settings:mocks.storedCodexSettings}),expect.any(Function));
   });
-  it('rolls back a verified pre-dispatch worker refusal without touching conversation history',async()=>{
-    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'research',contextMode:'selection'};
+  it.each(['project','research'] as const)('rolls back a verified pre-dispatch worker refusal in %s mode without touching conversation history',async accessMode=>{
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode,contextMode:'selection'};
     await boot();mocks.request.mockImplementation(async(op,data,onEvent)=>{
       if(op==='ask'){
         onEvent({id:'ask',type:'error',notAccepted:true,errorCode:'access_unverified'});
@@ -563,12 +563,38 @@ describe('Codex content integration', () => {
     expect(mocks.request).not.toHaveBeenCalled();expect(mocks.saveMessages).not.toHaveBeenCalled();expect(mocks.panel.setMessages).not.toHaveBeenCalled();
     expect(mocks.model!().codex?.instructions).toBe('Project-only notation');
   });
-  it('never promotes a different tab’s newly granted access into defaults without review',async()=>{
-    withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
+  it.each([true,false])('requires one review before copying a different tab’s access into defaults, observed=%s',async observed=>{
+    const account=withAccount();mocks.request.mockResolvedValue(historyPage());await boot();
     mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,accessMode:'full'};
+    if(observed){
+      const changed=vi.mocked(chrome.storage.onChanged.addListener).mock.calls[0][0];
+      changed({['codex:'+account.content+':0123456789abcdef01234567:settings']:{newValue:mocks.storedCodexSettings}},'local');
+      await flush();
+      expect(mocks.panelOptions!.getSettings().accessMode).toBe('full');
+    }
     await expect(mocks.actions!.defaultsCodex!()).rejects.toThrow('Review it before setting defaults');
     expect(mocks.saveDefaults).not.toHaveBeenCalled();
     expect(mocks.panelOptions!.getSettings().accessMode).toBe('full');
+    await mocks.actions!.defaultsCodex!();
+    expect(mocks.saveDefaults).toHaveBeenCalledExactlyOnceWith(account.content,expect.objectContaining({settings:mocks.storedCodexSettings}));
+    // Confirming account defaults does not confirm a pending send.
+    await expect(mocks.panelOptions!.onSend('Verify it')).rejects.toThrow('Access mode changed to Full Codex');
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+    mocks.request.mockImplementation(async op=>op==='ask'?{id:'answer',type:'done',text:'Done'}:historyPage());
+    await mocks.panelOptions!.onSend('Verify it');
+    expect(mocks.request.mock.calls.filter(([op])=>op==='ask')).toHaveLength(1);
+  });
+  it('retains the defaults review when a send detects expanded project context first',async()=>{
+    withAccount();mocks.request.mockResolvedValue(historyPage());
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection'};
+    await boot();
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS};
+    await expect(mocks.panelOptions!.onSend('Verify it')).rejects.toThrow('complete project');
+    expect(mocks.captureFull).not.toHaveBeenCalled();
+    await expect(mocks.actions!.defaultsCodex!()).rejects.toThrow('Review it before setting defaults');
+    expect(mocks.saveDefaults).not.toHaveBeenCalled();
+    await mocks.actions!.defaultsCodex!();
+    expect(mocks.saveDefaults).toHaveBeenCalledOnce();
   });
 
   it('uploads a complete fresh project with the active buffer before asking and sends only its snapshot reference', async () => {
@@ -1244,6 +1270,30 @@ describe('optional API source integration', () => {
 });
 
 describe('captured follow-up queue and active-turn steering',()=>{
+  it('keeps the visible chat and its queue intact when another tab switches before dispatch',async()=>{
+    withAccount();
+    mocks.storedCodexSettings={...DEFAULT_CODEX_SETTINGS,contextMode:'selection'};
+    const pending={id:'waiting',state:'queued',prompt:{question:'Follow-up',selection,settings:mocks.storedCodexSettings,files:[],note:'',conversationId}};
+    chrome.runtime.sendMessage=vi.fn(async value=>value.action==='read'
+      ? {ok:true,revision:'initial',items:[pending]}
+      : {ok:true,revision:crypto.randomUUID()}) as any;
+    mocks.request.mockResolvedValue(historyPage());
+    await boot();
+    const other='00000000-0000-7000-8000-000000000002';
+    mocks.request.mockResolvedValue(historyPage([],{conversationId:other,conversationTitle:'Other chat',remoteState:'active'}));
+    mocks.panelOptions!.onResumeQueue!();await flush();
+    expect(mocks.request.mock.calls.some(([op])=>op==='ask')).toBe(false);
+    expect(mocks.panel.setConversation.mock.lastCall![0]).toBe(conversationId);
+    expect(mocks.panel.setMessages).toHaveBeenLastCalledWith(initialMessages);
+    expect(mocks.panel.setRemoteState).toHaveBeenLastCalledWith('idle');
+    expect(mocks.panel.setQueue).toHaveBeenLastCalledWith([pending],true);
+    mocks.request.mockImplementation(async op=>op==='ask'?{id:'answer',type:'done',text:'Done'}:historyPage());
+    mocks.panelOptions!.onResumeQueue!();await flush();
+    const asks=mocks.request.mock.calls.filter(([op])=>op==='ask');
+    expect(asks).toHaveLength(1);
+    expect(asks[0][1]).toMatchObject({question:'Follow-up',selection,expectedConversationId:conversationId});
+    expect(mocks.panel.setQueue).toHaveBeenLastCalledWith([],false);
+  });
   it.each([['project','full'],['full','project'],['research','full']] as const)('keeps a queued %s question paused after switching access to %s',async(before,after)=>{
     const settings=(accessMode:NonNullable<CodexSettings['accessMode']>):CodexSettings=>({...DEFAULT_CODEX_SETTINGS,contextMode:'selection',...(accessMode==='project'?{}:{accessMode})});
     mocks.storedCodexSettings=settings(before);

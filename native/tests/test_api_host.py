@@ -103,6 +103,16 @@ class APIHostTests(unittest.TestCase):
         self.server_factory.assert_not_called()
         self.connection_factory.assert_not_called()
 
+    def test_changed_conversation_is_rejected_before_api_submission(self):
+        first = self.send(request(providerId=self.profile['id']), 'done')
+        result = self.send(request(id='stale', providerId=self.profile['id'],
+                                   expectedConversationId=None), 'error')
+        self.assertTrue(result.get('notAccepted'))
+        self.assertIn('another window', result['message'])
+        self.assertEqual(len(self.connections), 1)
+        self.assertEqual(self.native.api_backend.store_for({'providerId': self.profile['id']}).read(request()),
+                         first['threadId'])
+
     def test_credentials_are_rejected_on_normal_question_envelope(self):
         result = self.send(request(profile={'apiKey': SECRET}, providerId=self.profile['id']), 'error')
         self.assertIn('extension connection settings', result['message'])

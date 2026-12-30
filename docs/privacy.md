@@ -45,6 +45,7 @@ macOS 的产品根目录为 `~/Library/Application Support/OverleafPersonalTools
 | 位置／数据 | 保留与删除 |
 | --- | --- |
 | `codex-native-host/`、`native-host/` | 已安装程序和专用配置；对应安装器卸载时移除 |
+| Windows `preview-settings/` | 可选本机偏好，默认值及每个项目各一份。文件名可能含项目 ID。卸载助手后覆盖失效，文件保留。可用[配置工具](windows.md#本机预览偏好)分范围清空 |
 | `codex-workspace/` | 未指定工作区时，完整 Codex 使用按账号和项目分开的工作目录。这里产生的用户文件不随缓存清理删除 |
 | `codex-assistant/` | 助手本机历史、账号／项目绑定和相关数据；helper 卸载保留 |
 | `codex-assistant/api-connections/profiles.json` | API 连接与密钥；在连接管理页删除连接会删除该密钥，但不删除聊天 |
@@ -54,6 +55,8 @@ macOS 的产品根目录为 `~/Library/Application Support/OverleafPersonalTools
 | Overleaf 专用预览项目 | 云端预览文本与入口；由账号保留，需在 Overleaf 单独管理 |
 
 Mac 的 Native Messaging manifest 位于 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`。Windows manifest 位于产品根目录的 `NativeMessagingHosts`，并在当前用户 `HKCU\Software\Google\Chrome\NativeMessagingHosts` 注册。只允许仓库固定扩展 ID。
+
+打开项目时，扩展可将从当前页面验证得到的项目 ID 交给本机预览助手。助手仅返回补全、预览、引擎和编译器的默认值及该项目覆盖。此查询不启动 TeX 编译或模型请求。缺少助手或配置无效时，扩展继续使用浏览器设置。
 
 助手浏览器显示缓存最多 60 条、合计 350000 字符，包含问题、回答和引用；完整历史另由本机 helper／Codex 保存。最近回答超出缓存预算时可能显示为历史节选，当前页面中的完整回答不因此截断。待发送队列另限 8 项、总计 1 MiB，保存问题、引用、设置、源码快照引用及必要上下文；旧格式可能包含文本。刷新后暂停，不自动恢复发送。账号无法识别时，相关会话和队列不会按猜测的账号持久化。
 

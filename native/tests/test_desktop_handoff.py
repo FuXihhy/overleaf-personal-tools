@@ -246,7 +246,9 @@ class DesktopHandoffTests(unittest.TestCase):
     def test_revision_is_checked_again_after_owner_discovery(self):
         self.ipc.on_settings = lambda: self.world.turns.append(turn('raced', 'Another desktop question', 'Answer', timestamp=20))
         self.ask()
-        self.assertIn('New messages arrived', self.messages.wait('error')['message'])
+        error = self.messages.wait('error')
+        self.assertIn('New messages arrived', error['message'])
+        self.assertTrue(error['notAccepted'])
         self.assertFalse(any(method == 'start' for method, _ in self.ipc.calls))
         self.assert_owner_retained()
 

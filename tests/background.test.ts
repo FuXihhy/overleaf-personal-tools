@@ -38,9 +38,9 @@ function harness() {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('native messaging service worker', () => {
-  it('derives Personal Tools preference scope from the verified tab and filters the reply', async () => {
+  it.each(['mac', 'win'])('derives Personal Tools preference scope from the verified tab and filters the reply on %s', async os => {
     const { runtime, dispatch, ports } = harness();
-    runtime.getPlatformInfo = async () => ({ os: 'mac' } as chrome.runtime.PlatformInfo);
+    runtime.getPlatformInfo = async () => ({ os } as chrome.runtime.PlatformInfo);
     const call = dispatch({type:'opt:personal-tools-settings'});
     await Promise.resolve();
     const sent = ports[0].postMessage.mock.calls[0][0];
@@ -57,7 +57,7 @@ describe('native messaging service worker', () => {
   it('keeps browser settings when the native helper stalls or the OS is unsupported', async () => {
     vi.useFakeTimers();
     const {runtime, dispatch, ports} = harness();
-    runtime.getPlatformInfo = async () => ({os:'win'} as chrome.runtime.PlatformInfo);
+    runtime.getPlatformInfo = async () => ({os:'linux'} as chrome.runtime.PlatformInfo);
     await expect(dispatch({type:'opt:personal-tools-settings'}).response).resolves.toEqual({defaults:{},project:{}});
     expect(ports).toHaveLength(0);
     runtime.getPlatformInfo = async () => ({os:'mac'} as chrome.runtime.PlatformInfo);

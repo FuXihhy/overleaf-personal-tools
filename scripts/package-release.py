@@ -33,14 +33,14 @@ def archive(destination, entries):
 
 
 def main():
-    package = json.loads((ROOT / 'package.json').read_text())
+    package = json.loads((ROOT / 'package.json').read_bytes())
     version = package['version']
-    manifest = json.loads((ROOT / 'manifest.json').read_text())
-    built = json.loads((ROOT / 'dist/manifest.json').read_text())
+    manifest = json.loads((ROOT / 'manifest.json').read_bytes())
+    built = json.loads((ROOT / 'dist/manifest.json').read_bytes())
     if manifest['version'] != version or built['version'] != version:
         raise ValueError('Run the checks/build for the current version first.')
     files = subprocess.check_output(
-        ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=ROOT
+        ['git', 'ls-files', '--cached', '-z'], cwd=ROOT
     ).decode().split('\0')
     # Explicit roots keep unrelated local additions out of release artifacts.
     roots = {'src', 'native', 'tests', 'scripts', 'dev', 'assets', 'docs', 'acceptance', 'licenses'}
@@ -66,7 +66,8 @@ def main():
                 'native/install_codex.py', 'native/platform_utils.py', 'native/cache_lifecycle.py',
                 'pnpm-lock.yaml', 'vitest.config.ts', '.gitattributes', 'README.md', 'README.en.md', 'docs/installation.md',
                 'docs/windows.md', 'acceptance/README.md', 'acceptance/project/main.tex',
-                'acceptance/project/chapter.tex', 'scripts/windows-acceptance.py'}
+                'acceptance/project/chapter.tex', 'scripts/windows-acceptance.py',
+                'scripts/windows-preferences.py', 'native/windows_desktop.py', 'native/windows_tex.py'}
     required |= LICENSE_FILES
     if not required.issubset(names):
         raise ValueError('Source archive is missing required components: ' + str(required - names))
@@ -91,7 +92,7 @@ def main():
     archive(source, source_entries)
     checksums = ''.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n'
                         for path in (browser, source))
-    (output / 'SHA256SUMS.txt').write_text(checksums)
+    (output / 'SHA256SUMS.txt').write_bytes(checksums.encode('ascii'))
     print(json.dumps({'version': version, 'browserFiles': len(browser_entries),
                       'sourceFiles': len(source_entries), 'output': str(output)}, indent=2))
 

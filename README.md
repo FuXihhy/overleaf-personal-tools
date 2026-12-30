@@ -2,6 +2,8 @@
 
 **简体中文** | [English](README.en.md)
 
+**Windows 0.12.37** · [下载扩展与同版源码](https://github.com/FuXihhy/overleaf-personal-tools/releases/tag/v0.12.37-windows) · [更新方法和本机偏好](docs/windows.md) · [同步日志与验收范围](docs/windows-sync-0.12.37.md)
+
 为 Overleaf 增加项目命令补全、公式预览和文稿问答的 Chrome 扩展。支持 Overleaf 英文站与中文站，设置嵌入原有 **Settings → Extension**，界面跟随网站语言和主题。
 
 这是独立的非官方工具，与 Overleaf、OpenAI 或 API 服务商没有隶属或背书关系。目前通过 GitHub 源码和解压扩展分发，未在 Chrome Web Store 上架。

@@ -1605,10 +1605,14 @@ describe('native settings integration', () => {
     const guide=()=>document.getElementById('opt-codex-helper-guide')!;
     expect(guide().hidden).toBe(false);
     expect(guide().textContent).toContain('安装 Codex/API 连接程序');
-    expect(guide().textContent).toContain('native/install_codex.py');expect(guide().textContent).toContain('scripts/windows-acceptance.py');
+    expect(guide().textContent).toContain('native/install_codex.py');
+    expect(guide().textContent).toContain('scripts/windows-acceptance.py --setup --workspace "C:\\path\\to\\Overleaf"');
+    expect(guide().textContent).toContain('--api-only');
     expect(document.getElementById('opt-codex-status')?.textContent).toContain('未检测到本机');
     document.documentElement.lang='en';await flush();
     expect(guide().textContent).toContain('Install the Codex/API helper');
+    expect(guide().textContent).toContain('--setup --workspace "C:\\path\\to\\Overleaf"');
+    expect(guide().textContent).toContain('--api-only');
     model.codexModelsError='Other error';panel.update();
     expect(guide().hidden).toBe(true);
   });

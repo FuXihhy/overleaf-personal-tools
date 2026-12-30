@@ -35,7 +35,7 @@ from project_context import ProjectContextError, ProjectContextStore
 from cache_lifecycle import CacheLifecycle, CACHE_OPERATIONS, CACHE_FIELDS, validate_cache_request
 from context_transport import MAX_VALUE_BYTES, build_additional_context
 
-VERSION = "0.12.33"
+VERSION = "0.12.37"
 HOST_NAME = "com.overleaf.personal_tools.codex"
 # A 2,000-entry Unicode path manifest can exceed 2 MiB even with no content.
 # Individual operations retain their tighter validated limits.
@@ -186,6 +186,10 @@ class HostError(Exception):
 
 class AccessModeUnavailable(HostError):
     """The chosen runtime could not be established before submitting input."""
+
+
+class ConversationChanged(HostError):
+    """A binding or sync check rejected a question before submission."""
 
 
 class ProjectBusyError(HostError):
@@ -1068,7 +1072,9 @@ class SessionStore:
                                   (scope, identifier, len(prefix), prefix)).fetchall()
             valid = {message_id + ':' + str(index) for index in range(len(parts))}
             for row in existing:
-                if row['id'] not in valid:
+                # A steering message (turn:user:1:0) shares the initial
+                # question's prefix but is not a fragment of turn:user.
+                if row['id'].rsplit(':', 1)[0] == message_id and row['id'] not in valid:
                     db.execute("DELETE FROM messages WHERE scope=? AND conversation=? AND id=?", (scope, identifier, row['id']))
             db.execute("UPDATE conversations SET updated=MAX(updated,?), title=CASE WHEN title='Overleaf conversation' AND ?='user' THEN ? ELSE title END WHERE scope=? AND id=?",
                        (created, role, conversation_title(content), scope, identifier))
@@ -1610,7 +1616,8 @@ class NativeHost:
             return
         with self.state_lock:
             if self.busy:
-                self.emit(request["id"], "error", message="Codex is already answering. Stop the current answer first.")
+                self.emit(request["id"], "error", message="Codex is already answering. Stop the current answer first.",
+                          **({'notAccepted': True} if request['op'] == 'ask' else {}))
                 return
             self.busy = True
             self.cancelled.clear()
@@ -1777,10 +1784,10 @@ class NativeHost:
                     message = ''
                     if request['op'] == 'provider-save':
                         self.profiles.save(request['profile'])
-                        message = 'API connection saved on this Mac.'
+                        message = 'API connection saved on this computer.'
                     elif request['op'] == 'provider-delete':
                         self.profiles.delete(request['providerId'])
-                        message = 'API connection removed. Saved conversations remain on this Mac.'
+                        message = 'API connection removed. Saved conversations remain on this computer.'
                     elif request['op'] == 'provider-test':
                         models = self.profiles.test(request['providerId'])
                         message = ('API connection verified; %s models listed. No question or project content was sent.' % len(models)) if models else 'The API endpoint responded with an empty model list. The configured model has not been verified; no question or project content was sent.'
@@ -1833,7 +1840,9 @@ class NativeHost:
                 start_rejected = (request['op'] == 'ask' and not self.active_turn
                                   and isinstance(error, AppServerRPCError)
                                   and error.method == 'turn/start' and error.code in (-32600, -32602))
-                rejected = (route_rejected or source_rejected or start_rejected
+                preflight_rejected = (request['op'] == 'ask' and not self.active_turn
+                                      and isinstance(error, (ConversationChanged, ProjectBusyError)))
+                rejected = (route_rejected or source_rejected or start_rejected or preflight_rejected
                             or isinstance(error, (AccessModeUnavailable, APIPreflightError)))
                 self._source_rejected(request, confirmed=rejected)
                 self.emit(request["id"], "error", message=safe_error(error),
@@ -2099,17 +2108,17 @@ class NativeHost:
 
     def check_sync(self, request, sync):
         if sync['remoteState'] == 'active':
-            raise HostError('Codex is still answering in this conversation. Wait for the desktop answer to finish; messages will continue to sync.')
+            raise ConversationChanged('Codex is still answering in this conversation. Wait for the desktop answer to finish; messages will continue to sync.')
         if sync['remoteState'] != 'idle':
-            raise HostError('The latest Codex conversation state could not be confirmed. Refresh the conversation before sending.')
+            raise ConversationChanged('The latest Codex conversation state could not be confirmed. Refresh the conversation before sending.')
         if 'expectedSyncRevision' in request and request['expectedSyncRevision'] != sync['syncRevision']:
-            raise HostError('New messages arrived from Codex. Let the conversation sync, then send your question again.')
+            raise ConversationChanged('New messages arrived from Codex. Let the conversation sync, then send your question again.')
 
     def ask(self, request):
         # The worker owns the project lock here. A browser's earlier history
         # read may predate another window's new-chat/select operation.
         if 'expectedConversationId' in request and self.store.read(request) != request['expectedConversationId']:
-            raise HostError('The active conversation changed in another window. Reload the conversation and send the question again.')
+            raise ConversationChanged('The active conversation changed in another window. Reload the conversation and send the question again.')
         self.pending_history = None
         try:
             self._ask(request)
@@ -2162,13 +2171,19 @@ class NativeHost:
         existing = self.store.read(request)
         if existing:
             self.check_sync(request, self.refresh_history(request, self.store.conversation(request, existing), server))
-            if mode == 'full':
-                params.update(local_resume_access(server, cwd))
             params.update({"threadId": existing, "excludeTurns": True})
+            def resume_params(connection):
+                # A fresh connection can resolve a named profile instead of
+                # the old sandbox (or vice versa). Never mix the two policies.
+                if mode == 'full':
+                    return {**params, **local_resume_access(connection, cwd)}
+                return params
+
+            opening = resume_params(server)
             try:
                 # For paginated threads resume acquires Codex's cross-process
                 # writer lock. Never bypass, delete, or steal another writer.
-                result = server.request("thread/resume", params)
+                result = server.request("thread/resume", opening)
             except HostError as error:
                 if writer_conflict(error):
                     try:
@@ -2187,10 +2202,9 @@ class NativeHost:
                         if not self.account(server):
                             raise HostError('Finish signing in to Codex, then check the connection again. No question was sent.')
                         self.check_sync(request, self.refresh_history(request, self.store.conversation(request, existing), server))
-                        if mode == 'full':
-                            params.update(local_resume_access(server, cwd))
+                        opening = resume_params(server)
                         try:
-                            result = server.request('thread/resume', params)
+                            result = server.request('thread/resume', opening)
                         except HostError as recovery_error:
                             if writer_conflict(recovery_error):
                                 if mode != 'project':

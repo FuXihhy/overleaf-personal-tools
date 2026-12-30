@@ -29,6 +29,61 @@ host = module("host", DIRECTORY / "host.py")
 installer = module("installer", DIRECTORY / "install.py")
 
 
+@unittest.skipUnless(os.name == 'nt', 'Windows private preview settings')
+class WindowsPreferences(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / '中文 user & space'
+        self.home.mkdir()
+        self.env = dict(os.environ, USERPROFILE=str(self.home))
+        self.project = 'a' * 24
+
+    def change(self, *args, valid=True):
+        script = DIRECTORY.parent / 'scripts' / 'windows-preferences.py'
+        result = subprocess.run([sys.executable, '-X', 'utf8', script, *args], capture_output=True,
+                                env=self.env, timeout=10)
+        if not valid:
+            self.assertNotEqual(result.returncode, 0)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def probe(self, project):
+        message = json.dumps(dict(version=1, id='win', op='personal-tools-settings', projectId=project)).encode()
+        result = subprocess.run([sys.executable, '-X', 'utf8', DIRECTORY / 'host.py'], env=self.env,
+                                input=struct.pack('<I', len(message)) + message,
+                                capture_output=True, check=True, timeout=10)
+        return host.read_message(io.BytesIO(result.stdout))['preferences']
+
+    def test_private_defaults_and_scoped_overrides_round_trip_through_native_frames(self):
+        self.assertEqual(self.change(), {})
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.change('--completion', 'off', '--preview', 'on')
+        self.change('--project', self.project.upper(), '--compiler', 'xelatex', '--engine', 'tex')
+        defaults = {'completion': False, 'preview': True}
+        self.assertEqual(self.probe(self.project), {'defaults': defaults,
+                         'project': {'previewEngine': 'tex', 'texCompiler': 'xelatex'}})
+        self.assertEqual(self.probe('b' * 24), {'defaults': defaults, 'project': {}})
+        self.assertEqual(self.change('--project', self.project, '--engine', 'inherit'), {'texCompiler': 'xelatex'})
+        self.change('--project', self.project, '--clear')
+        self.assertEqual(self.probe(self.project), {'defaults': defaults, 'project': {}})
+
+    def test_untrusted_values_links_and_paths_are_ignored(self):
+        self.change('--project', '../outside', '--preview', 'on', valid=False)
+        self.assertEqual(self.probe('../outside'), {})
+        self.change('--completion', 'off')
+        path = host.windows_preference_path(self.home)
+        path.write_bytes(b'{"preview":true,"completion":1,"previewEngine":"other","secret":"private"}')
+        self.assertEqual(self.probe(self.project)['defaults'], {'preview': True})
+        os.link(path, self.home / 'link')
+        self.assertEqual(self.probe(self.project)['defaults'], {})
+        (self.home / 'link').unlink()
+        for body in (b'{', b'{"preview":true}' + b' ' * 4096):
+            path.write_bytes(body)
+            self.assertEqual(self.probe(self.project)['defaults'], {})
+
+
 @unittest.skipUnless(sys.platform == 'darwin', 'Personal Tools macOS integration')
 class PersonalToolsPreferences(unittest.TestCase):
     def setUp(self):

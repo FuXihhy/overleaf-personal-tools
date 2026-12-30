@@ -966,7 +966,7 @@ class APIBackend:
         with store.lock(request), contextlib.ExitStack() as transport:
             conversation = store.read(request)
             if 'expectedConversationId' in request and request['expectedConversationId'] != conversation:
-                raise APIError('The active conversation changed in another window. Reload it before sending.')
+                raise APIPreflightError('The active conversation changed in another window. Reload it before sending.')
             sync = {'remoteState': 'idle', 'syncRevision': store.sync_revision(request, conversation, 'idle')}
             self.host.check_sync(request, sync)
             if self.host.cancelled.is_set() or self.host.closed.is_set():

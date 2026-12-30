@@ -175,7 +175,8 @@ export function registerNativeTransport(runtime: NativeRuntime, tabRemoval?: Tab
       };
       const timer = setTimeout(finish, 2500);
       void (async () => {
-        if ((await runtime.getPlatformInfo?.())?.os !== 'mac' || finished) { finish(); return; }
+        const os = (await runtime.getPlatformInfo?.())?.os;
+        if ((os !== 'mac' && os !== 'win') || finished) { finish(); return; }
         const id = crypto.randomUUID();
         port = runtime.connectNative(TEX_NATIVE_HOST);
         port.onDisconnect.addListener(() => { void runtime.lastError; finish(); });

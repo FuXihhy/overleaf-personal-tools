@@ -31,7 +31,7 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
     port.onMessage.addListener(async raw => {
       const data = record(raw);
       if (!validCodexRequest(raw) || raw.projectId !== projectId) {
-        if (typeof data?.id === 'string' && /^[\w-]{1,100}$/.test(data.id)) send({ id: data.id, type: 'error', message: 'Invalid Codex request or project.' });
+        if (typeof data?.id === 'string' && /^[\w-]{1,100}$/.test(data.id)) send({ id: data.id, type: 'error', notAccepted: true, message: 'Invalid Codex request or project.' });
         return;
       }
       if (ended || pending.has(raw.id)) return;
@@ -45,10 +45,10 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
         if (cancelledAsk) { send({id:raw.id,type:'done'}); return; }
       }
       if (['ask', 'new-chat', 'history-select'].includes(raw.op) && projectTurns.has(projectId)) {
-        send({ id: raw.id, type: 'error', message: 'This project is already answering in another request. Stop it or wait before starting another conversation.' }); return;
+        send({ id: raw.id, type: 'error', notAccepted: true, message: 'This project is already answering in another request. Stop it or wait before starting another conversation.' }); return;
       }
       if (pending.size >= 4 || raw.op === 'ask' && [...pending.values()].some(p => p.op === 'ask')) {
-        send({ id: raw.id, type: 'error', message: 'A Codex request is already running.' }); return;
+        send({ id: raw.id, type: 'error', notAccepted: true, message: 'A Codex request is already running.' }); return;
       }
       try {
         const timer = setTimeout(() => {
@@ -72,7 +72,9 @@ export function registerCodexTransport(runtime: typeof chrome.runtime, allowed: 
           // close retires this exact entry, even if its id is later reused.
           const saved = await loadCodexSettings(projectId,raw.accountId).catch(()=>undefined);
           if (ended || pending.get(raw.id) !== entry) return;
-          if (mode !== 'project' && (!raw.settings?.enabled || !saved?.enabled || codexAccessMode(saved) !== mode)) {
+          // Match the captured mode in both directions. Status checks don't carry turn settings.
+          const modeChanged = !raw.providerId && raw.settings && codexAccessMode(saved) !== mode;
+          if (modeChanged || (mode !== 'project' && (!raw.settings?.enabled || !saved?.enabled))) {
             release(raw.id);
             send({id:raw.id,type:'error',notAccepted:true,errorCode:'access_unverified',
               message:'Access mode could not be verified. Review the project settings before sending again.'});

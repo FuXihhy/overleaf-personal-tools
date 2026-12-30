@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { resolve, extname } from 'node:path';
+import { resolve, extname, sep } from 'node:path';
 import { build } from 'esbuild';
 import { strToU8, zipSync } from 'fflate';
 import { sources, PROJECT_ID } from '../dev/fixtures.mjs';
@@ -27,7 +27,7 @@ const server = createServer(async (request, response) => {
     if (path === `/project/${PROJECT_ID}/download/zip`) { response.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': zip.length }).end(zip); return; }
     const allowed = path.startsWith('/dev/') || path.startsWith('/dist/');
     const target = path === `/project/${PROJECT_ID}` || path === '/' ? resolve(root, 'dev/index.html') : allowed ? resolve(root, '.' + path) : '';
-    if (!target || !target.startsWith(root + '/')) { response.writeHead(404).end('Not found'); return; }
+    if (!target || !target.startsWith(root + sep)) { response.writeHead(404).end('Not found'); return; }
     const body = await readFile(target);
     response.writeHead(200, { 'Content-Type': contentTypes[extname(target)] || 'application/octet-stream', 'Cache-Control': 'no-store' }).end(body);
   } catch { response.writeHead(404).end('Not found'); }

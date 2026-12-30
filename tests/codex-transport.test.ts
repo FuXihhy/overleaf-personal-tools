@@ -107,6 +107,20 @@ describe('Codex native broker', () => {
     expect(h.native[0].postMessage).toHaveBeenLastCalledWith({...steer,id:'retry'});
     h.stop();
   });
+  it('also pauses project-only asks and steering if access changed at the last handoff',async()=>{
+    const h=broker(),port=h.open();
+    const ask={...request(),accountId:ACCOUNT,settings:DEFAULT_CODEX_SETTINGS};
+    const steer={...ask,id:'steer',op:'steer',expectedConversationId:'00000000-0000-7000-8000-000000000001',expectedTurnId:'active'};
+    vi.stubGlobal('chrome',{storage:{local:{get:async()=>({[settingsKey]:elevated('full').settings})}}});
+    for (const message of [ask,steer]) {
+      port.receive(message);await flushBroker();
+      expect(port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({id:message.id,type:'error',notAccepted:true,errorCode:'access_unverified'}));
+    }
+    expect(h.native).toHaveLength(0);
+    port.receive({...request('check','status'),accountId:ACCOUNT});await flushBroker();
+    expect(h.native[0].postMessage).toHaveBeenCalledWith(expect.objectContaining({op:'status'}));
+    h.stop();
+  });
   it('does not forward an elevated request on unverified, revoked, mismatched or API settings',async()=>{
     const h=broker(),port=h.open(),ask=elevated('full');
     const read=vi.fn()
@@ -232,7 +246,7 @@ describe('Codex native broker', () => {
     first.receive(request('cancel', 'cancel'));
     h.native[0].receive({ id: 'cancel', type: 'done' });
     second.receive(request('still-busy'));
-    expect(second.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'still-busy', type: 'error' }));
+    expect(second.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'still-busy', type: 'error', notAccepted: true }));
     h.native[0].receive({ id: 'first', type: 'done', text: 'Partial response' });
     second.receive(request('second'));
     expect(h.native[1].postMessage).toHaveBeenLastCalledWith(request('second'));

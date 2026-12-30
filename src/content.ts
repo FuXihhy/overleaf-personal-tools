@@ -58,14 +58,14 @@ async function start() {
   let cacheRevision:string|undefined;
   const codexClient = new CodexClient(projectId, accountId, () => context.invalidate('extension-updated'));
   const provider = () => model.codex?.providerId;
-  class AccessReviewRequired extends Error {}
+  class SubmissionReviewRequired extends Error {}
   const requestCodex: CodexClient['request'] = async (...args) => {
     const [op,data,onEvent]=args;
     const requestProvider=provider();
     let accessRejected = false;
     try {
       if(readOverleafAccount()!==accountId)throw new Error('The Overleaf account changed. Refresh this project page before continuing.');
-      if (!requestProvider && (op === 'ask' || op === 'steer') && codexAccessMode(data?.settings) !== 'project') {
+      if (!requestProvider && (op === 'ask' || op === 'steer')) {
         return await codexClient.request(op,data,event=>{
           if (event.type === 'error' && event.notAccepted && event.errorCode === 'access_unverified') accessRejected = true;
           onEvent?.(event);
@@ -75,7 +75,7 @@ async function start() {
       const scoped={...data,providerId:provider()};
       return await (onEvent ? codexClient.request(op,scoped,onEvent) : codexClient.request(op,scoped));
     } catch(error) {
-      if (accessRejected) throw new AccessReviewRequired(codexText('未能核实访问模式。消息尚未发送，请检查项目设置后重试。','Access mode could not be verified. Nothing was sent. Check the project settings and try again.'));
+      if (accessRejected) throw new SubmissionReviewRequired(codexText('未能核实访问模式。消息尚未发送，请检查项目设置后重试。','Access mode could not be verified. Nothing was sent. Check the project settings and try again.'));
       // Ask evaluates the native admission evidence before classifying errors.
       if(context.alive() && requestProvider===provider() && op!=='status' && op!=='provider-list' && op!=='ask')codexCatalogue.reportFailure(error);
       throw error;
@@ -90,7 +90,7 @@ async function start() {
   let codexSettingsWrite: Promise<void> | undefined;
   let codexSettingsWriteError = '';
   let codexSettingsRevision = 0;
-  let reviewBeforeSending = '';
+  const pendingReview = { send: '', defaults: '' };
   let codexCancelled = false;
   let sourceRecoveryWarning = '', cacheFailureMessage = '';
   let codexNativePending = false;
@@ -277,7 +277,7 @@ async function start() {
           : await saveCodexSettings(projectId, accountId, next, previousMode, previousProvider ?? null, restore, previous);
         if (!context.alive()) return;
         model.codex = saved ?? next;
-        if (changed || restore || previousMode !== codexAccessMode(next) || codexCacheMode(previous)!==codexCacheMode(next)) reviewBeforeSending='';
+        if (changed || restore || previousMode !== codexAccessMode(next) || codexCacheMode(previous)!==codexCacheMode(next)) pendingReview.send=pendingReview.defaults='';
         if (saved && JSON.stringify(saved)!==JSON.stringify(next)) {
           noteSharedChanges(next, saved, 'observe');
           ui.reconcileCodex(next,saved);
@@ -478,7 +478,7 @@ async function start() {
 
   function accessChanged(queued: boolean) {
     const mode = codexAccessLabel(getLocale(), codexAccessMode(model.codex));
-    return new AccessReviewRequired(queued
+    return new SubmissionReviewRequired(queued
       ? codexText(`访问模式已变为「${mode}」。队列已暂停，请恢复原模式后继续，或移除该条并按新模式提问。`, `Access mode changed to ${mode}. Queue paused. Restore its original mode to resume, or remove it and ask again in the new mode.`)
       : codexText(`访问模式已变为「${mode}」。请确认后重新发送。`, `Access mode changed to ${mode}. Review it before sending again.`));
   }
@@ -501,10 +501,14 @@ async function start() {
       : codexText('另一页面更改了模型或思考强度，请核对输入框下方的选项。','Another page changed the model or reasoning effort. Check the controls below your draft.');
     // Interrupt last-moment changes, and require review when a different
     // page expands access, even if it did so while this tab was hidden.
-    if(modeChanged || contextChanged || action==='send')reviewBeforeSending=notice;
+    if(modeChanged || contextChanged || action==='send')pendingReview.send=notice;
+    // A storage notification can precede the click. Reviewing one turn must
+    // not also confirm a new default for every other project, or vice versa.
+    if(modeChanged || contextChanged || action==='defaults')pendingReview.defaults=modeChanged
+      ? codexText('访问模式已改变。请核对后再设为默认。','The access mode changed. Review it before setting defaults.')
+      : contextChanged ? codexText('上下文范围已改变。请核对后再设为默认。','The context scope changed. Review it before setting defaults.') : notice;
     if(action==='observe' || action==='view')codexPanel.setStatus(notice);
-    if(action==='defaults')throw new AccessReviewRequired(modeChanged?codexText('访问模式已改变。请核对后再设为默认。','The access mode changed. Review it before setting defaults.'):notice);
-    if(action==='queued' && modeChanged){reviewBeforeSending='';throw accessChanged(true);}
+    if(action==='queued' && modeChanged){pendingReview.send='';throw accessChanged(true);}
   }
   async function prepareCodexSettings(action:SettingsAction = 'send') {
     // A closed settings dialog can still have queued or failed autosaves. Never
@@ -529,9 +533,9 @@ async function start() {
         model.codex=latest;refreshCacheNotice();codexPanel.update();ui.refreshForm();ui.update();
         if(current)noteSharedChanges(current,latest,action);
       }
-      if(action==='send' && reviewBeforeSending){
-        const notice=reviewBeforeSending;reviewBeforeSending='';
-        throw new AccessReviewRequired(notice);
+      if((action==='send' || action==='defaults') && pendingReview[action]){
+        const notice=pendingReview[action];pendingReview[action]='';
+        throw new SubmissionReviewRequired(notice);
       }
       return;
     }
@@ -764,6 +768,10 @@ async function start() {
             // Do not silently attach the visible draft or its name to a chat
             // another tab selected since this page last loaded history.
             const retryDraft = !!draftRetryId && merged.id === draftRetryId && !merged.messages.length && !prepared;
+            if (prepared && prepared.conversationId !== merged.id) {
+              throw new SubmissionReviewRequired(codexText('其他窗口切换了对话，队列已暂停。请在该窗口切回原对话后再继续。',
+                'Another window switched conversations. Queue paused. Switch back to the original conversation there before resuming.'));
+            }
             if (nativeHistoryLoaded && merged.id !== activeConversationId && !prepared && !retryDraft) {
               throw new Error(codexText('另一个窗口切换了对话，请在此页重新选择对话或新建对话。',
                 'Another window changed the conversation. Select a conversation or start a new one here.'));
@@ -771,7 +779,6 @@ async function start() {
             if (!retryDraft) selectConversation(merged.id, current.conversationTitle);
             historyCursor=merged.cursor;nativeHistoryLoaded=true;
             applyRemoteState(current);
-            if(prepared && prepared.conversationId!==activeConversationId)throw new Error(codexText('其他窗口切换了对话，排队消息已暂停。','Another window switched conversations. The queued message is paused.'));
             latest=merged.messages;
             rollbackMessages=latest;
             if(JSON.stringify(latest)!==JSON.stringify(previousMessages)){
@@ -867,7 +874,7 @@ async function start() {
             codexPanel.setStatus(desktopFailureNotice);
             throw new Error(desktopFailureNotice);
           }
-          if (error instanceof AccessReviewRequired) throw error;
+          if (error instanceof SubmissionReviewRequired) throw error;
           if (submitted) codexCatalogue.reportFailure(error);
           model.codexStatus = codexError(error)+(submitted?'':codexText(' 问题尚未发送，草稿与引用已保留。',' The question was not sent. Your draft and quotations were kept.'));
           if(cacheReadError && !submitted && /^(?:完整项目同步失败|Complete project synchronization failed)/.test(model.codexStatus))
@@ -981,7 +988,7 @@ async function start() {
       promptQueue.finish(id);
     }catch(error){
       if(error instanceof QueueConflict){promptQueue.release(id);promptQueue.pause();throw new Error(queueConflictNotice());}
-      if(submitted && !(error instanceof AccessReviewRequired))promptQueue.finish(id,codexError(error));
+      if(submitted && !(error instanceof SubmissionReviewRequired))promptQueue.finish(id,codexError(error));
       else{promptQueue.release(id);promptQueue.pause();}
       throw error;
     }finally{queuePreparing--;publishQueue();void drainQueue();}
@@ -999,9 +1006,9 @@ async function start() {
         catch(error){
           if(error instanceof QueueConflict){
             promptQueue.release(item.id);promptQueue.pause();codexPanel.setStatus(queueConflictNotice());
-          } else if (error instanceof AccessReviewRequired) {
+          } else if (error instanceof SubmissionReviewRequired) {
             // Nothing was dispatched. Keep this unsent item editable and
-            // resumable under its original mode, even across page reloads.
+            // resumable in its original conversation and access mode.
             promptQueue.release(item.id);promptQueue.pause();codexPanel.setStatus(error.message);
           } else promptQueue.finish(item.id,codexError(error));
         }

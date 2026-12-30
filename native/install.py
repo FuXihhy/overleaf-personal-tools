@@ -43,7 +43,7 @@ def require_owned_directory(directory):
         raise ValueError("Refusing a symlink at the dedicated native host directory.")
     if directory.exists():
         marker = directory / MARKER
-        if not marker.is_file() or is_link(marker) or json.loads(marker.read_text()).get("name") != HOST_NAME:
+        if not marker.is_file() or is_link(marker) or json.loads(marker.read_bytes()).get("name") != HOST_NAME:
             raise ValueError("Existing native host directory is not marked as owned by this installer.")
 
 
@@ -53,7 +53,7 @@ def install(identifier, source, home):
     if is_link(manifest_path):
         raise ValueError("Refusing a symlink at the native host manifest.")
     if manifest_path.exists():
-        previous = json.loads(manifest_path.read_text())
+        previous = json.loads(manifest_path.read_bytes())
         if previous.get("name") != HOST_NAME or previous.get("path") != str(directory / LAUNCH_NAME):
             raise ValueError("Existing native host registration belongs to another installation.")
     prepare_directories(home, directory, manifest_path)
@@ -92,7 +92,7 @@ def uninstall(home):
     if is_link(manifest_path):
         raise ValueError("Refusing to remove a symlink native host registration.")
     if manifest_path.exists():
-        current = json.loads(manifest_path.read_text())
+        current = json.loads(manifest_path.read_bytes())
         if current.get("name") != HOST_NAME or current.get("path") != str(directory / LAUNCH_NAME):
             raise ValueError("Refusing to remove another native host installation.")
     registration(home, HOST_NAME, manifest_path, remove=True)
@@ -115,7 +115,7 @@ def main():
         directory, manifest_path = uninstall(home)
         print("Removed %s and %s" % (manifest_path, directory))
         return
-    identifier = extension_id(json.loads(options.extension_manifest.read_text()))
+    identifier = extension_id(json.loads(options.extension_manifest.read_bytes()))
     source = Path(__file__).resolve().parent / "host.py"
     if not source.is_file() or not Path(PYTHON).is_file():
         raise ValueError("Missing host.py or the fixed system Python runtime.")

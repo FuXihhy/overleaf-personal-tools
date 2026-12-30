@@ -26,6 +26,8 @@ Version 0.12.29 lets users rename conversations and keep private notes in projec
 
 Version 0.12.31 adds an optional Antigravity connection via the separately installed official CLI. It uses existing native messaging permissions. The CLI manages login and can retain conversation records. Selecting Antigravity sends questions, preferences, quotes, recent turns and the selected context (including all project text in project mode) to that service upon submission.
 
+Version 0.12.37 for Windows (2026-12-30) uses the existing native messaging permission to query optional local preview preferences for the current project. The helper receives the verified project ID and returns only four preview and completion options. No new Chrome permissions or remote endpoints were added.
+
 Version 0.12.36 (2026-12-30) supports labelled relations from extarrows and extpfeil, preserves physics operator delimiters and fixes bundled matrix previews. This release adds no permissions, storage or external requests.
 
 Version 0.12.35 (2026-12-30) adds a draggable question navigator to the conversation and read-only preview. Excerpts come from loaded questions in the page. Navigation adds no permissions, storage or external requests.
